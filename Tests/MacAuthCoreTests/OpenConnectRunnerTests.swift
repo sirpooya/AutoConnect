@@ -63,9 +63,10 @@ final class OpenConnectRunnerTests: XCTestCase {
 
     /// Route and DNS chatter, and the harmless vpnc-script noise, must not be mistaken for state.
     func testIgnoresIrrelevantLines() {
+        // "Connected to <ip>:<port>" is deliberately absent: it is now parsed as the gateway
+        // endpoint. See OpenConnectDetailParsingTests.
         let noise = [
             "POST https://GATEWAY.Example.com:8443/",
-            "Connected to 203.0.113.130:8443",
             "SSL negotiation with gateway.example.com",
             "Got CONNECT response: HTTP/1.1 200 OK",
             "add net 10.100.100.0: gateway 10.100.100.188",
