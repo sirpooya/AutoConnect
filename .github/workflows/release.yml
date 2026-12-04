@@ -359,7 +359,10 @@ jobs:
             echo "No release for ${tag} yet; creating it."
             notes_file="$(mktemp)"
 
-            if python3 Scripts/changelog-section.py "${version}" > "${notes_file}"; then
+            # Images in the changelog are repo paths; the release page and Sparkle need full URLs,
+            # pinned to the tag so a later edit cannot change what an old release showed.
+            image_base="https://raw.githubusercontent.com/${{ github.repository }}/${tag}"
+            if python3 Scripts/changelog-section.py "${version}" --image-base "${image_base}" > "${notes_file}"; then
               echo "Notes come from CHANGELOG.md."
               gh release create "${tag}" \
                 --title "AutoConnect ${version}" \

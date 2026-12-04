@@ -67,6 +67,17 @@ struct VPNSection: View {
                     text: vpn.reconnectReason ?? "The tunnel stopped responding."
                 )
             }
+
+            // The kill switch has taken the machine offline. Said here because a dead internet
+            // with no visible cause reads as a broken network, not as a feature working.
+            if vpn.isBlockingInternet {
+                detailRow(
+                    icon: "lock.fill",
+                    text: vpn.phase.isWorking
+                        ? "Internet blocked until the VPN is back."
+                        : "Internet blocked. Dismiss the error or disconnect to lift it."
+                )
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -399,17 +410,6 @@ struct VPNSection: View {
             // Green is what a copied account code does. The label is left alone so the row
             // cannot change width under the pointer.
             .foregroundStyle(didCopyLog ? Color.green : Color.secondary)
-
-            // A Button, not a Link. `Link(destination:)` evaluates its URL every time the row
-            // is laid out, and building that URL reads the log file behind a `queue.sync`, so a
-            // view refresh became a synchronous disk read on the main thread. The click is the
-            // only moment the URL is wanted.
-            Button("Report Issue") {
-                NSWorkspace.shared.open(DiagnosticLog.issueURL())
-            }
-            .buttonStyle(.link)
-            .font(.system(size: 9))
-            .foregroundStyle(.secondary)
 
             Spacer(minLength: 0)
         }

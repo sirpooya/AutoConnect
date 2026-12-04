@@ -68,6 +68,7 @@ struct AccountListView: View {
     /// Needed to hand the settings window the same objects the panel uses.
     @EnvironmentObject private var vpn: VPNController
     @EnvironmentObject private var notifier: VPNStatusNotifier
+    @ObservedObject private var permission = PrivilegedAccessModel.shared
 
     /// Opens the app's own settings window. Deliberately not SwiftUI's `Settings` scene, which
     /// macOS opens by itself at launch.
@@ -77,8 +78,14 @@ struct AccountListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // The VPN is the reason this app exists, so it sits above the codes.
-            VPNSection()
+            // The VPN is the reason this app exists, so it sits above the codes. Until the helper
+            // is approved there is no connection to offer, so its place asks for the approval
+            // instead. The codes below need no permission and stay usable either way.
+            if permission.needsApproval {
+                PermissionPrompt()
+            } else {
+                VPNSection()
+            }
 
             Divider()
 

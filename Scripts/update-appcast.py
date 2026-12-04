@@ -29,6 +29,12 @@ APPCAST = "appcast.xml"
 def inline(text):
     """Bold, code and links, on text that has already been HTML-escaped."""
     text = escape(text)
+    # Before links, or the link rule eats the image's brackets and leaves a stray "!".
+    text = re.sub(
+        r"!\[([^\]]*)\]\(([^)\s]+)\)",
+        r'<img src="\2" alt="\1" style="display:block;width:100%;height:auto;border-radius:10px;margin:4px 0 12px">',
+        text,
+    )
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", r'<a href="\2">\1</a>', text)
     text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
     text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
@@ -67,6 +73,14 @@ def markdown_to_html(text):
             close_list()
             level = len(heading.group(1))
             html.append(f"<h{level}>{inline(heading.group(2))}</h{level}>")
+            continue
+
+        # The changelog's one-line summary is written as "> text". Sparkle drew the marker as a
+        # literal "&gt;" at the top of 1.10.0's notes, so it becomes the opening paragraph.
+        quote = re.match(r"^>\s?(.*)$", line)
+        if quote:
+            close_list()
+            html.append(f"<p>{inline(quote.group(1))}</p>")
             continue
 
         bullet = re.match(r"^[-*]\s+(.*)$", line)

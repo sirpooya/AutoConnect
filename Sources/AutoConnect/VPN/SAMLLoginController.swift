@@ -80,6 +80,10 @@ final class SAMLLoginController: NSObject {
     /// Recorded so Settings can offer that site's saved password first, and for nothing else.
     private(set) var observedIdPHost: String?
 
+    /// Every host the sign-in loaded anything from, pages and their scripts alike. The kill switch
+    /// lets these through, because a reconnect has to sign in again with the internet blocked.
+    private(set) var visitedHosts = Set<String>()
+
     init(
         authRequest: ConfigAuth.AuthRequest,
         profile: VPNProfile,
@@ -283,6 +287,21 @@ final class SAMLLoginController: NSObject {
         }
     }
 
+    /// Asks the page which hosts it loaded from. Navigation alone only sees the pages, and a
+    /// sign-in page whose scripts and styles are blocked does not work.
+    private func recordHosts(in webView: WKWebView) {
+        if let host = webView.url?.host { visitedHosts.insert(host) }
+        let script = """
+            Array.from(new Set(performance.getEntriesByType('resource').map(function (e) {
+                try { return new URL(e.name).hostname } catch (x) { return '' }
+            })))
+            """
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            guard let hosts = result as? [String] else { return }
+            Task { @MainActor in self?.visitedHosts.formUnion(hosts.filter { !$0.isEmpty }) }
+        }
+    }
+
     /// True once the browser has reached the URL the gateway nominated as the end of the flow.
     private func isFinalURL(_ url: URL?) -> Bool {
         guard let url else { return false }
@@ -302,6 +321,7 @@ extension SAMLLoginController: WKNavigationDelegate {
         // The cookie may be set before the nominated final URL is reached, so check on every
         // completed navigation rather than only at the end.
         checkForToken()
+        recordHosts(in: webView)
 
         // The flow can end on a navigation that is still settling: keep typing into a webview
         // whose window has already gone and the log reads as a login continuing past its failure.

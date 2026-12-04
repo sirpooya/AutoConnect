@@ -62,6 +62,10 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
     /// the machine stays on the VPN with nothing managing it. Adoption exists for the cases this
     /// cannot cover, a crash or a force quit, but a deliberate quit means deliberately off.
     func applicationWillTerminate(_ notification: Notification) {
+        // Before the guard: a block is up exactly when the tunnel is not, and nothing will be
+        // left running to lift it.
+        vpn.releaseKillSwitchNow()
+
         guard vpn.isConnected || vpn.hasRunningTunnel else { return }
 
         DiagnosticLog.write("quit: tearing down the tunnel")

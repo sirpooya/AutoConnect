@@ -27,10 +27,33 @@ def section(text, version):
     return found.group(1).strip() if found else ""
 
 
+def absolute_images(text, base):
+    """Turn `![alt](release-notes/x.jpg)` into a full URL.
+
+    The changelog's banner line names a file in the repo, which means nothing on the release page
+    or inside Sparkle's update window. Full URLs and data URIs are left alone.
+    """
+    if not base:
+        return text
+
+    def resolve(match):
+        alt, src = match.group(1), match.group(2)
+        if re.match(r"^[a-z]+:", src):
+            return match.group(0)
+        return f"![{alt}]({base.rstrip('/')}/{src.lstrip('./')})"
+
+    return re.sub(r"!\[([^\]]*)\]\(([^)\s]+)\)", resolve, text)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("version")
     parser.add_argument("--path", default=CHANGELOG)
+    parser.add_argument(
+        "--image-base",
+        default="",
+        help="URL that relative image paths are resolved against, e.g. a raw.githubusercontent tag",
+    )
     args = parser.parse_args()
 
     try:
@@ -45,7 +68,7 @@ def main():
         print(f"error: no section for {args.version} in {args.path}", file=sys.stderr)
         return 1
 
-    print(body)
+    print(absolute_images(body, args.image_base))
     return 0
 
 

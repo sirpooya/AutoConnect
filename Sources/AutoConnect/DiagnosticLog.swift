@@ -127,16 +127,4 @@ enum DiagnosticLog {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report(), forType: .string)
     }
-
-    /// A GitHub issue with the report already in it, or the plain issues page when the URL could
-    /// not be built. Never fails closed: the point is to get the user somewhere they can report.
-    static func issueURL() -> URL {
-        IssueReport.url(
-            issues: AppLinks.issues,
-            title: "Cannot connect",
-            version: versionText,
-            system: systemText,
-            log: contents()
-        ) ?? AppLinks.issues
-    }
 }

@@ -10,6 +10,25 @@ section when a release is cut.
 
 ## [Unreleased]
 
+> **New: Block internet while reconnecting.** If the VPN drops, no app can go online until AutoConnect has it back. Plus: no more Terminal commands to set AutoConnect up.
+
+![Block internet while reconnecting](release-notes/kill-switch-b.jpg)
+
+### Added
+- **Block internet while reconnecting.** Turn it on in Settings > General. If the VPN drops, nothing can reach the internet until AutoConnect has the tunnel back, so no app goes online without the VPN. The block lifts the moment the tunnel returns or you disconnect.
+
+### Changed
+- No more Terminal commands. AutoConnect now includes OpenConnect. The first time, the menu bar panel asks you to click Allow and enter your Mac password once; that sets up both connecting and blocking, and updates don't ask again.
+- Simpler Settings: shorter notes for reconnects, notifications and updates, and the OpenConnect version has moved to the bottom of General.
+- The connection log now includes what OpenConnect printed, so a connect that stalls shows where. Its copy button in About now reads Copy to Clipboard.
+- AutoConnect notices a dropped network straight away and shows Reconnecting within a second, instead of up to a minute later.
+
+### Removed
+- The Report Issue button under a connection error and the Report with log button in About. Copy Log is still there.
+
+### Fixed
+- Connecting no longer tries to write the VPN's DNS servers into your Wi-Fi or Ethernet settings, or blank them out on disconnect. VPN DNS is still set the normal way and works as before.
+
 ## [1.10.0] - 2026-10-28
 
 > Gateway certificate renewals no longer break connecting, plus clearer errors and settings fixes.
