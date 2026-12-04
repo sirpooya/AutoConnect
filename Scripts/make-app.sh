@@ -10,7 +10,8 @@
 #   Scripts/make-app.sh                    # release build, signed with the first Apple Development identity
 #   SIGN_IDENTITY="-" Scripts/make-app.sh  # ad-hoc signature
 #   CONFIG=debug Scripts/make-app.sh       # debug build
-#   VERSION=1.2.0 Scripts/make-app.sh      # stamp a version other than the default
+#   VERSION=1.2.0 Scripts/make-app.sh      # stamp a version other than the newest release
+#   APP_OUTPUT_DIR=build/helper-test Scripts/make-app.sh  # build alongside an existing copy
 #   REQUIRE_ICON=1 Scripts/make-app.sh     # fail instead of falling back to the generic icon
 #
 set -euo pipefail
@@ -20,9 +21,25 @@ cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
 APP_NAME="AutoConnect"
 BUNDLE_ID="com.pooya.AutoConnect"
-VERSION="${VERSION:-1.6.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
-APP_DIR="build/${APP_NAME}.app"
+# Local builds default to the newest release, not a fixed number. A hardcoded 1.6.0 / build 1
+# made every local build read as an old version in About, and Sparkle compares build numbers, so
+# it offered to "update" a test build to the last release and replace it. The release workflow
+# passes both explicitly.
+LATEST_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+VERSION="${VERSION:-${LATEST_TAG#v}}"
+VERSION="${VERSION:-0.0.0}"
+# The feed on origin/main is read too: the release workflow commits there, so a local clone that has
+# not pulled since the last release would otherwise stamp a build Sparkle still calls outdated.
+LATEST_BUILD="$( { cat appcast.xml 2>/dev/null; git show origin/main:appcast.xml 2>/dev/null; } \
+    | sed -n 's:.*<sparkle\:version>\([0-9][0-9]*\)</sparkle\:version>.*:\1:p' | sort -n | tail -1)"
+BUILD_NUMBER="${BUILD_NUMBER:-${LATEST_BUILD:-1}}"
+APP_OUTPUT_DIR="${APP_OUTPUT_DIR:-build}"
+mkdir -p "${APP_OUTPUT_DIR}"
+APP_OUTPUT_DIR="$(cd "${APP_OUTPUT_DIR}" && pwd)"
+APP_DIR="${APP_OUTPUT_DIR}/${APP_NAME}.app"
+VPN_ENGINE="AutoConnectOpenConnect"
+VPN_SERVICE_ID="${BUNDLE_ID}.VPNHelper"
+VPN_ENGINE_ID="${BUNDLE_ID}.OpenConnect"
 
 # Always universal, and not only so an Intel Mac can run it.
 #
@@ -56,10 +73,41 @@ if [[ ! -x "${BINARY}" ]]; then
     exit 1
 fi
 
+# The SDK the binary says it was built with decides how AppKit draws it: 26 or later gets the
+# current design (Liquid Glass switches, popover corners), anything older gets the legacy look.
+# SwiftPM 6.4's default build engine (Xcode 27) compiles against the real SDK but stamps the
+# deployment target (14.0) as the SDK version, so the app came out looking like macOS 14. The old
+# engine stamps it correctly but cannot be used: it bakes a .build path into Bundle.module.
+# So the stamp is corrected here, to the SDK the build actually used.
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+xcrun vtool -set-build-version macos 14.0 "${SDK_VERSION}" -replace \
+    -output "${BINARY}.stamped" "${BINARY}"
+mv "${BINARY}.stamped" "${BINARY}"
+STAMPED="$(otool -l "${BINARY}" | awk '/LC_BUILD_VERSION/{f=1} f&&/ sdk /{print $2; exit}')"
+if [[ "${STAMPED}" != "${SDK_VERSION}" ]]; then
+    echo "Binary is stamped with SDK ${STAMPED}, expected ${SDK_VERSION}" >&2
+    exit 1
+fi
+echo "    SDK stamp: ${STAMPED}"
+
+VPN_PAYLOAD="${PWD}/.build/openconnect-payload"
+echo "==> Preparing the bundled VPN engine"
+Scripts/build-openconnect.sh "${VPN_PAYLOAD}"
+
 echo "==> Assembling ${APP_DIR}"
 rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${BINARY}" "${APP_DIR}/Contents/MacOS/${APP_NAME}"
+install -m 755 "${VPN_PAYLOAD}/${VPN_ENGINE}" "${APP_DIR}/Contents/MacOS/${VPN_ENGINE}"
+install -m 755 "${VPN_PAYLOAD}/vpnc-script" "${APP_DIR}/Contents/Resources/vpnc-script"
+ditto "${VPN_PAYLOAD}/OpenConnectLicenses" "${APP_DIR}/Contents/Resources/OpenConnectLicenses"
+# No helper ships any more; the one-time setup installs openconnect and a sudo rule instead.
+# The old helper's plist stays only so the app can unregister it on Macs that approved an earlier
+# build: SMAppService finds a daemon by its plist in the bundle, even to remove it.
+mkdir -p "${APP_DIR}/Contents/Library/LaunchDaemons"
+VPN_PLIST="${APP_DIR}/Contents/Library/LaunchDaemons/${VPN_SERVICE_ID}.plist"
+install -m 644 "Scripts/${VPN_SERVICE_ID}.plist" "${VPN_PLIST}"
+plutil -lint "${VPN_PLIST}"
 
 # SwiftPM emits target resources as a side-by-side .bundle. Bundle.module looks in the main
 # bundle's Resources directory first, so copying it here is what makes the menu bar icon resolve
@@ -148,7 +196,7 @@ ICON_KEYS=""
 if [[ -d "${ICON_SOURCE}" ]] && xcrun -f actool >/dev/null 2>&1; then
     echo "==> Compiling app icon"
     xcrun actool "${ICON_SOURCE}" \
-        --compile "${PWD}/${APP_DIR}/Contents/Resources" \
+        --compile "${APP_DIR}/Contents/Resources" \
         --app-icon AppIcon \
         --output-partial-info-plist "$(mktemp -t autoconnect-icon-plist)" \
         --platform macosx \
@@ -319,7 +367,7 @@ fi
 
 sign_item() {
     codesign --force "${RUNTIME_FLAGS[@]+"${RUNTIME_FLAGS[@]}"}" "${TIMESTAMP_FLAG}" \
-        --sign "${SIGN_IDENTITY}" "$1" 2>&1 | sed 's/^/    /'
+        --sign "${SIGN_IDENTITY}" "$@" 2>&1 | sed 's/^/    /'
 }
 
 # The app itself, and only the app, carries the entitlements. The hardened runtime blocks the
@@ -351,10 +399,21 @@ if [[ -d "${SPARKLE_VERSION_DIR}/Updater.app" ]]; then
     sign_item "${SPARKLE_VERSION_DIR}/Updater.app"
 fi
 sign_item "${SPARKLE_FRAMEWORK}"
+sign_item --identifier "${VPN_ENGINE_ID}" "${APP_DIR}/Contents/MacOS/${VPN_ENGINE}"
 sign_app "${APP_DIR}"
 
 echo "==> Verifying"
 codesign --verify --deep --strict "${APP_DIR}" && echo "    signature OK"
+
+for vpn_binary in "${VPN_ENGINE}"; do
+    vpn_archs="$(xcrun lipo -archs "${APP_DIR}/Contents/MacOS/${vpn_binary}")"
+    for arch in arm64 x86_64; do
+        if [[ " ${vpn_archs} " != *" ${arch} "* ]]; then
+            echo "${vpn_binary} is missing ${arch} (has: ${vpn_archs})" >&2
+            exit 1
+        fi
+    done
+done
 
 # Checked, not assumed. This entitlement failing to apply is invisible at runtime until someone
 # opens the camera scanner and is told the camera is blocked, with nothing in System Settings to

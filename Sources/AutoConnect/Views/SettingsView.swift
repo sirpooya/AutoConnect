@@ -29,9 +29,7 @@ struct SettingsView: View {
     }
 
     @State private var otpAccountID: UUID?
-    @State private var openconnectPath = ""
-    /// Nil until the probe answers, and nil for good if there is no binary to ask.
-    @State private var openconnectVersion: String?
+    @State private var openconnectVersion = "Checking…"
     @State private var status: String?
     @State private var launchAtLogin = false
     /// Guards the write-through: `load` assigns every field, and those assignments
@@ -92,16 +90,8 @@ struct SettingsView: View {
     private func writeThrough<Content: View>(_ content: Content) -> some View {
         content
             .onAppear(perform: load)
-            .onChange(of: openconnectPath) { _, _ in persist() }
             .onChange(of: otpAccountID) { _, _ in persist() }
             .onDisappear { WindowActivation.release() }
-            // Spawning openconnect takes milliseconds, but it is still a process, and the pane
-            // must not be waiting on one. Re-runs if the path changes underneath it, whether
-            // typed, Located, or loaded from a different connection.
-            .task(id: openconnectPath) {
-                let path = openconnectPath
-                openconnectVersion = await Task.detached { OpenConnectVersion.read(at: path) }.value
-            }
     }
 
     private func sheets<Content: View>(_ content: Content) -> some View {
@@ -313,11 +303,12 @@ struct SettingsView: View {
             reconnectSection
             notificationsSection
             startupSection
-            openconnectSection
 
             if let status, tab == .general {
                 SettingsFootnote(text: status)
             }
+
+            openconnectSection
         }
     }
 
@@ -331,7 +322,19 @@ struct SettingsView: View {
         }
         SettingsFootnote(
             text: "Renews the session before expiry and restores the tunnel if it drops or "
-                + "the network changes. Never connects on its own until you have connected once."
+                + "the network changes."
+        )
+
+        // A card of its own, so each switch sits directly above the note that explains it.
+        SettingsCard {
+            SettingsRow(title: "Block internet while reconnecting") {
+                SettingsSwitch(isOn: $vpn.killSwitchEnabled)
+            }
+            .disabled(!vpn.autoReconnect)
+        }
+        .padding(.top, 6)
+        SettingsFootnote(
+            text: "Pauses internet access while the VPN is reconnecting. Disconnecting yourself never blocks it."
         )
     }
 
@@ -356,8 +359,7 @@ struct SettingsView: View {
                 .foregroundStyle(.orange)
         } else {
             SettingsFootnote(
-                text: "A banner when the VPN connects, disconnects, drops and reconnects, or "
-                    + "renews its session near expiry. Never for the steps in between."
+                text: "On connect, disconnect, drop, reconnect and session renewal."
             )
         }
     }
@@ -385,96 +387,17 @@ struct SettingsView: View {
         SettingsSectionHeader(text: "openconnect")
             .padding(.top, 10)
         SettingsCard {
-            SettingsFieldRow(
-                title: "Binary",
-                placeholder: "/opt/homebrew/bin/openconnect",
-                text: $openconnectPath,
-                monospaced: true
-            )
-
-            // Only shown once there is a binary to ask, and only once it has answered: nil still
-            // means "checking" while the binary exists, and the row would be noise otherwise.
-            if binaryExists {
-                SettingsDivider()
-                SettingsRow(title: "Version") {
-                    Text(openconnectVersion.map { "Version \($0)" } ?? "Checking\u{2026}")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            // Only when it is missing: with a working tunnel binary there is nothing to install
-            // and nothing to find, and the row would be an instruction for a problem nobody has.
-            if !binaryExists {
-                SettingsDivider()
-                SettingsRow(title: "Install") {
-                    HStack(spacing: 6) {
-                        Button("Locate\u{2026}") { locateBinary() }
-                        if let command = installAdvice.command {
-                            SettingsCopyButton(title: "Copy Command", value: command)
-                        } else if let link = installAdvice.link {
-                            Button("Get Homebrew") { NSWorkspace.shared.open(link) }
-                        }
-                    }
-                    .controlSize(.small)
-                }
+            SettingsRow(title: "Version") {
+                Text(openconnectVersion)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
         }
-
-        if !binaryExists {
-            SettingsFootnote(text: installAdvice.message)
-                .foregroundStyle(.orange)
+        .task {
+            let path = PrivilegedAccessModel.bundledEngine.path
+            let version = await Task.detached { OpenConnectVersion.read(at: path) }.value
+            openconnectVersion = version ?? "Unavailable"
         }
-
-        SettingsSectionHeader(text: "Administrator rights")
-            .padding(.top, 10)
-        SettingsCard {
-            if sudoersRuleInstalled {
-                SettingsRow(title: "No password needed") {
-                    SettingsCopyButton(title: "Copy Command", value: SetupCommands.sudoersRemoveCommand)
-                        .controlSize(.small)
-                }
-            } else {
-                SettingsRow(title: "Skip the password prompt") {
-                    SettingsCopyButton(
-                        title: "Copy Command",
-                        value: SetupCommands.sudoersInstallCommand(
-                            user: NSUserName(),
-                            binaryPath: profileBinaryPath
-                        )
-                    )
-                    .controlSize(.small)
-                }
-            }
-        }
-        SettingsFootnote(
-            text: sudoersRuleInstalled
-                ? "openconnect can already open the tunnel without asking for your password. "
-                    + "Remove the rule any time with the command above."
-                : "Lets openconnect open the tunnel without asking for your password each time. "
-                    + "The same rule works for anything else running as you, so only add it on "
-                    + "a Mac you trust."
-        )
-    }
-
-    /// Lets someone point the app at an openconnect Homebrew did not put where this app looks,
-    /// which is every Intel Mac, MacPorts, and any custom prefix.
-    private func locateBinary() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose the openconnect binary"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = false
-        // /usr/local and /opt are hidden in the standard sidebar, and the binary lives in one of
-        // them on most machines, so both the flag and a sensible starting directory are needed.
-        panel.showsHiddenFiles = true
-        panel.directoryURL = URL(
-            fileURLWithPath: (openconnectPath as NSString).deletingLastPathComponent
-        )
-
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        openconnectPath = url.path
     }
 
     // MARK: - Authenticator
@@ -569,30 +492,6 @@ struct SettingsView: View {
 
     // MARK: - State
 
-    private var binaryExists: Bool {
-        FileManager.default.isExecutableFile(atPath: openconnectPath)
-    }
-
-    /// Whether the passwordless rule is already on this Mac. `/etc/sudoers.d` is world-traversable
-    /// even though the file inside is root-only, so checking it needs no elevated rights.
-    private var sudoersRuleInstalled: Bool {
-        FileManager.default.fileExists(atPath: SetupCommands.sudoersFile)
-    }
-
-    /// Which advice is true on this machine: openconnect comes from Homebrew, and telling someone
-    /// without Homebrew to run `brew install` sends them to "command not found".
-    private var installAdvice: SetupCommands.InstallAdvice {
-        SetupCommands.openconnectInstall(homebrewInstalled: SetupCommands.homebrewPath() != nil)
-    }
-
-    /// The path the sudo rule has to name, which is the one the runner will launch. The field is
-    /// the live value, and falling back to the placeholder keeps the command valid while it is
-    /// empty rather than offering a rule with a hole in it.
-    private var profileBinaryPath: String {
-        let typed = openconnectPath.trimmingCharacters(in: .whitespaces)
-        return typed.isEmpty ? VPNProfile.empty.openconnectPath : typed
-    }
-
     private func accountLabel(_ account: Account) -> String {
         account.displaySubtitle.isEmpty
             ? account.displayTitle
@@ -601,7 +500,6 @@ struct SettingsView: View {
 
     private func load() {
         let profile = vpn.profile
-        openconnectPath = profile.openconnectPath
         otpAccountID = profile.otpAccountID
         launchAtLogin = LaunchAtLogin.isEnabled
         // Permission may have been granted in System Settings since the app launched, and this
@@ -619,9 +517,6 @@ struct SettingsView: View {
         // editor, and reading them from `vpn.profile` here is what keeps an edit made there
         // from being written back over.
         var profile = vpn.profile
-        // Trim only on the way out. Trimming the bound state instead would stop the
-        // field accepting a space you are about to type over.
-        profile.openconnectPath = openconnectPath.trimmingCharacters(in: .whitespaces)
         profile.otpAccountID = otpAccountID
 
         store.upsert(profile)

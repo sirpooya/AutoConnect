@@ -31,7 +31,7 @@ Keep it minimal and dependency-light. No cloud sync, no accounts, no analytics.
 - **Base32:** implement a small RFC 4648 Base32 decoder (secrets in `otpauth://` are Base32; Foundation only has Base64)
 - **SAML login:** `WebKit` (`WKWebView`, `WKHTTPCookieStore`, `WKWebsiteDataStore`)
 - **Gateway calls:** `URLSession` posting Cisco `config-auth` XML
-- **Tunnel:** `Process` spawning `/opt/homebrew/bin/openconnect` (runtime dependency, detected at launch)
+- **Tunnel:** bundled OpenConnect, installed root-owned by a one-time password prompt and run through a sudo rule
 - **Updates:** `Sparkle` 2.9+, the one Swift package, wrapped by `UpdateController`
 
 > Do NOT add SwiftOTP, or any other Swift package, unless a task truly needs it. Ask first.
@@ -43,14 +43,14 @@ Keep it minimal and dependency-light. No cloud sync, no accounts, no analytics.
 
 ## Project Layout
 
-A Swift package with two targets, so `swift test` covers all the logic from the terminal and the
-UI stays out of the tested surface. `Scripts/make-app.sh` wraps the executable into the `.app`
+A Swift package with shared code and the menu bar app. `swift test`
+covers the shared logic. `Scripts/make-app.sh` wraps the app and the bundled OpenConnect into the `.app`
 bundle a menu-bar app needs. **Anything worth testing belongs in `AutoConnectCore`**, which is why
 `ReconnectPolicy` lives there despite being used only by the app.
 
 ```
 Sources/
-├── AutoConnectCore/                      # pure logic, no UI, 305 tests
+├── AutoConnectCore/                      # pure logic, no UI, 323 tests
 │   ├── Crypto/
 │   │   ├── Base32.swift              # RFC 4648 decode + encode
 │   │   └── TOTP.swift                # RFC 6238 / RFC 4226 truncation
@@ -68,11 +68,11 @@ Sources/
 │       ├── BoundedProcess.swift       # runs a system tool with a deadline, never an unbounded wait
 │       ├── ConfigAuthXML.swift        # Cisco config-auth builders, parser, group probe
 │       ├── GatewayClient.swift        # the POSTs, SHA1 pinning, learn-on-first-contact
-│       ├── OpenConnectRunner.swift    # process spawn, output parsing, state machine
+│       ├── KillSwitch.swift           # when to block, the pf ruleset, the pfctl commands
+│       ├── OpenConnectRunner.swift    # tunnel arguments, output parsing, state machine
 │       ├── OpenConnectVersion.swift   # asks the installed binary what version it is
 │       ├── PinnedCertificate.swift    # what the pinned cert says: names, issuer, expiry
 │       ├── ReconnectPolicy.swift      # when to renew, back off, give up, or distrust "connected"
-│       ├── SetupCommands.swift        # install and sudo lines the user copies, built from the same constants
 │       ├── StatusNotification.swift   # which status changes earn a banner, and what it says
 │       └── TunnelStats.swift          # netstat counters, rates, byte formatting
 └── AutoConnect/                           # the app
@@ -93,6 +93,7 @@ Sources/
     │   └── UpdateController.swift     # Sparkle: the tunnel gate and the activation policy
     ├── VPN/
     │   ├── VPNController.swift        # sequences the four connect steps, owns VPN state
+    │   ├── KillSwitchController.swift # runs pfctl through sudo, off the main thread
     │   ├── SAMLLoginController.swift  # WKWebView login, acSamlv2Token capture
     │   └── LoginFormFiller.swift      # injected scanner/filler for the IdP form
     ├── Views/
@@ -308,16 +309,58 @@ Summary of the behavior contract:
   the menu bar acts on that one. Credentials were briefly a list of their own and were folded
   back in: with one gateway it was an entity to keep straight rather than a saving.
 - The group comes from a group-less init POST (`ConfigAuth.parseProbe`), never typed.
-- Detect the openconnect binary at launch; if missing, say so plainly and point at
-  `brew install openconnect`.
-- **Setup the user must do by hand ships as a command to copy, never as "see the README."** A
-  downloaded `.app` has no README beside it. `SetupCommands` builds both lines (the brew install and
-  the sudoers drop-in) from the same constants `OpenConnectRunner` launches with, so a pasted rule
-  cannot cover a path the app does not use, and the advice changes when Homebrew itself is absent
-  rather than telling someone to run a command that will say "command not found". Settings also
-  offers Locate, since only one machine in the world has openconnect exactly where the default
-  looks.
+- **Root comes from one password prompt, not a helper and not Terminal.** Until it is set up,
+  `PermissionPrompt` takes the VPN row's place (the codes below stay usable): "Allow
+  AutoConnect to:" with one plain row per job, then Allow. Allow runs one AppleScript
+  `do shell script ... with administrator privileges` (`PrivilegedInstall.rootCommand`) that
+  installs the bundled OpenConnect and vpnc-script root-owned in
+  `/Library/PrivilegedHelperTools/AutoConnect` and writes `/etc/sudoers.d/autoconnect` (checked
+  with `visudo` first) covering exactly what the app runs: that openconnect, the pid-file
+  shutdown, host-route deletes and the kill switch's pfctl commands. The rule never points into
+  the app bundle, which the user can overwrite. `PrivilegedAccessModel` decides from disk and
+  `sudo -n -l`, never a first-run flag (osx-flipoff's rule): an update with the same OpenConnect
+  asks nothing; one with a new OpenConnect asks once more, because the installed copy no longer
+  matches by SHA-256.
+  **Why not the SMAppService helper an earlier build used:** a privileged daemon needs the app
+  signed by an Apple team, and release builds are ad-hoc signed on CI, so a released copy could
+  never have connected. The helper's plist still ships only so the app can unregister it on Macs
+  that approved that build; SMAppService finds a daemon by its plist even to remove it.
 - Disconnect must actually tear down the tunnel and restore routing.
+- **openconnect's output is read as it arrives** (`readabilityHandler`, `availableData`), never
+  with a call that waits for a byte count: the earlier helper used `FileHandle.read(upToCount:)`,
+  and the tunnel came up while its "Connected" line sat unsent, so the app showed "Starting
+  tunnel..." over a working VPN. The app gives openconnect 60s to report anything before it
+  tears the tunnel down and says so, so silence can never again look like progress.
+- **The vpnc-script's `networksetup -setdnsservers` step is disabled** (`PrivilegedInstall.withoutPersistentDNS`,
+  applied when the setup installs the script). DNS is already published through `scutil` under
+  the utun service, which is what works. The extra step looks up the service behind the default
+  route after the tunnel owns it, finds none, and logs " is not a recognized network service";
+  had it found one, it would have written the VPN's DNS into the user's Wi-Fi settings for good
+  and set them to Empty on disconnect. Homebrew's identical script always failed the same way.
+- **The kill switch blocks the reconnect gap, nothing else.** With Block internet while
+  reconnecting on (it needs Reconnect automatically), a pf ruleset in the anchor
+  `com.apple/autoconnect` drops all outbound traffic from the moment a tunnel that existed is lost
+  until it is back, the user disconnects, or a give-up error is dismissed. A first connect never
+  blocks. Let through: DNS, DHCP, the local network, the gateway, and every host the last sign-ins
+  loaded from (`SAMLLoginController.visitedHosts`, remembered per connection), because the
+  reconnect must sign in again. pf filters by address, not by app; per-app needs a Network
+  Extension and an Apple entitlement. The block is lifted on quit and on the next launch after a
+  crash, and the panel says when it is up, since a dead internet with no visible cause reads as a
+  broken network.
+  **It goes up at once, with no DNS on the way.** `KillSwitchController` blocks with addresses
+  it already knows (learned by `prepare` while connected, kept in defaults) and only then
+  re-resolves, four seconds at most. The first live test waited on lookups against a dead
+  network and put the block up a minute late. There is deliberately no lock beside the
+  connection name: a lock reads as "this connection is secure", not "the block is armed". The
+  "Internet blocked until the VPN is back." line under the status is the one signal.
+- **A drop is seen at the adapter, not through the tunnel.** One `NWPathMonitor` per adapter type
+  (Wi-Fi, wired, cellular), each with `requiredInterfaceType`, so the default route does not
+  matter. A monitor on the default path counted utun and read "satisfied" for most of a minute
+  after Wi-Fi went; one that only prohibited `.other` read "lost" 0.4s after every connect,
+  because the connect moves the default route onto utun. A loss must last 1.5s to count, so an
+  adapter handover is not a drop. Losing the uplink while connected moves the phase to reconnecting at once
+  (which also raises the block); if openconnect's connection survives a short outage and it never
+  speaks, the phase returns to connected five seconds after the network does.
 
 ## Features / Behavior (authenticator half)
 - Menu bar dropdown lists each account with issuer, label, live code, and a shrinking progress ring/bar for the period.
@@ -365,13 +408,9 @@ has the Check Now button and the automatic-checks switch; `UpdateController` own
 - Never log the TOTP seed, the VPN password, the `acSamlv2Token`, or the session token. Redact
   tokens in any diagnostic output.
 - Keep secrets out of SwiftUI state longer than needed; hold decoded key data only during code generation.
-- **The App Sandbox must be OFF, and network access is required.** This reverses the original
-  spec, for two unavoidable reasons: a sandboxed app cannot spawn `/opt/homebrew/bin/openconnect`
-  or read its output, and the connector must reach the gateway and the IdP. Restrict traffic to
-  the gateway host and the IdP by code, since the entitlement can no longer do it.
-- Root privilege for the `utun` device: start with a sudoers NOPASSWD rule for the openconnect
-  binary, and treat an `SMAppService` privileged helper as a later phase. Document the tradeoff
-  in the README, including that the rule lets anything running as this user start the VPN.
+- The app needs network access to the gateway and identity provider. OpenConnect, run
+  as root through the sudo rule, creates the `utun` device; pfctl applies the firewall rules.
+  The app handles SAML and writes the resulting cookie to OpenConnect on stdin.
 - Storing the corporate password and TOTP seed together on one machine means that machine alone
   satisfies both factors. This is a deliberate, user-approved tradeoff. Note it in the README;
   do not silently expand it (no exporting secrets, no syncing, no telemetry).
@@ -428,7 +467,16 @@ has the Check Now button and the automatic-checks switch; `UpdateController` own
   dies of SIGPIPE, and the pipeline reports failure while the thing being looked for is right
   there. Capture the output first, then match it. Both the rpath check in `make-app.sh` and the one
   in the release workflow were written this way and reported a missing rpath that was present.
-- Verified toolchain on this machine: macOS 26.5.1, Xcode 26.6, Swift 6.3.3, arm64.
+- **The SDK stamp decides the look.** AppKit gives the current design (Liquid Glass switches,
+  popover corners) only to a binary whose LC_BUILD_VERSION says SDK 26 or later. SwiftPM 6.4's
+  default engine (Xcode 27) stamps the deployment target, 14.0, so the app came out looking like
+  macOS 14. `make-app.sh` restamps it with `vtool` to the real SDK and fails if it did not take.
+  `--build-system native` stamps correctly but cannot be used: it bakes a .build path into
+  `Bundle.module`.
+- **Local builds stamp the newest release's version and build**, from the latest `v*` tag and the
+  highest `sparkle:version` in the feed (local and origin/main). A fixed default of 1.6.0 / 1 read
+  as an old version in About and made Sparkle offer to replace a test build with the release.
+- Verified toolchain on this machine: Xcode 27.2, Swift 6.4.2, arm64.
 
 ## Definition of Done
 
@@ -482,12 +530,13 @@ Updates:
 - [ ] **An update installs end to end**, meaning a real release is offered to an older copy and
       replaces it. Needs two releases to exist and `SPARKLE_PRIVATE_KEY` to be set on the repo.
 
-**The one thing left is B6, the privileged helper, and it is optional.** Everything else in the
-connector has now been run live: connect, zero-typing autofill, disconnect, and renewal at expiry.
-Root still comes from the sudoers rule, which Settings installs, detects and removes for the user
-(`SetupCommands`) rather than pointing at a README. `SMAppService` is used here only for the login
-item, not for a helper. A live connect or disconnect still needs asking first, because the session
-at risk is the one the user is working over.
+- [x] **The kill switch works on a real drop.** Verified live on 2026-12-04 (through the earlier
+      helper): blocked at once, held through the outage, let the re-sign-in through (gateway plus
+      remembered sign-in hosts) and lifted the moment the tunnel was back.
+- [ ] **The one-time password setup, end to end:** Allow, password, connect, Wi-Fi drop, block,
+      reconnect, unblock, all through the sudo rule. Not yet run live.
+- [ ] **A CI-built release connects.** The release workflow must build the bundled OpenConnect
+      (`Scripts/build-openconnect.sh`) on the runner; untested there.
 
 ## Changelog
 

@@ -27,6 +27,11 @@ final class VPNController: ObservableObject {
         case retrying(RetryStatus)
         case failed(String)
 
+        var isConnectedPhase: Bool {
+            if case .connected = self { return true }
+            return false
+        }
+
         var isWorking: Bool {
             switch self {
             case .contactingGateway, .awaitingLogin, .exchangingToken, .startingTunnel,
@@ -87,6 +92,15 @@ final class VPNController: ObservableObject {
             case .connected, .failed: isRenewing = false
             default: break
             }
+            // A new attempt re-resolves what the block lets through: the network has just come
+            // back, and the addresses learned before it went may have moved.
+            let attemptStarted = phase == .contactingGateway && oldValue != .contactingGateway
+            updateKillSwitch(refresh: attemptStarted)
+            // Learn the reconnect's addresses while the network works, so a block can go up
+            // instantly when it does not.
+            if case .connected = phase, !(oldValue.isConnectedPhase), killSwitchEnabled {
+                killSwitch.prepare(hosts: killSwitchHosts)
+            }
         }
     }
 
@@ -117,6 +131,7 @@ final class VPNController: ObservableObject {
     static let historyLength = 40
 
     private var runner: OpenConnectRunner?
+    private var sudoTunnel: SudoTunnel?
     private var connectTask: Task<Void, Never>?
     private var login: SAMLLoginController?
     private var clockTask: Task<Void, Never>?
@@ -143,15 +158,37 @@ final class VPNController: ObservableObject {
         didSet {
             UserDefaults.standard.set(autoReconnect, forKey: "autoconnect.autoReconnect")
             autoReconnect ? scheduleRenewal() : cancelRenewal()
+            updateKillSwitch()
         }
     }
 
+    // MARK: Kill switch
+
+    /// Whether to block the internet while a dropped tunnel is being rebuilt. Off by default: it
+    /// takes the whole machine offline, and nobody should find that out by surprise.
+    @Published var killSwitchEnabled = UserDefaults.standard.bool(forKey: "autoconnect.killSwitch") {
+        didSet {
+            UserDefaults.standard.set(killSwitchEnabled, forKey: "autoconnect.killSwitch")
+            updateKillSwitch()
+        }
+    }
+
+    /// True while the block is actually in place, not merely wanted.
+    @Published private(set) var isBlockingInternet = false
+
+    private let killSwitch = KillSwitchController()
+    /// What was last asked of `killSwitch`, so a phase change that keeps the answer the same does
+    /// not update the rules again, and a late engage cannot report over a release that followed it.
+    private var killSwitchWanted = false
+
+    private static let signInHostsKey = "autoconnect.killSwitch.signInHosts"
+
     private let policy = ReconnectPolicy()
     private var renewalTask: Task<Void, Never>?
-    private var pathMonitor: NWPathMonitor?
+    private var pathMonitors: [NWPathMonitor] = []
     private var wakeObserver: NSObjectProtocol?
     /// Set when a stale gateway route was found but could not be removed automatically.
-    private var staleRouteHint: String?
+    private var staleRouteHint = false
     /// Set when this launch adopted a tunnel it did not start, so Disconnect still works.
     private var adoptedPID: Int32?
     private var consecutiveFailures = 0
@@ -242,7 +279,8 @@ final class VPNController: ObservableObject {
         guard !CommandLine.arguments.contains("--playground") else { return }
         #endif
 
-        switch TunnelAdoption.decide(marker: OpenConnectRunner.pidFilePath) {
+        let decision = TunnelAdoption.decide(marker: OpenConnectRunner.pidFilePath)
+        switch decision {
         case .none:
             return
 
@@ -405,7 +443,7 @@ final class VPNController: ObservableObject {
     /// launch or one still coming up. Quitting has to tear those down too, not just a tunnel that
     /// finished connecting.
     var hasRunningTunnel: Bool {
-        runner != nil || adoptedPID != nil
+        runner?.isRunning == true || sudoTunnel?.isRunning == true || adoptedPID != nil
     }
 
     var isConnected: Bool {
@@ -456,6 +494,15 @@ final class VPNController: ObservableObject {
         // "https:///" and failing with something about a malformed URL.
         guard profile.isComplete else {
             phase = .failed("This connection is not set up yet. Add a gateway in Settings.")
+            return
+        }
+
+        // The panel asks for the one-time password while setup is missing, so reaching here
+        // without it means a keyboard shortcut. Say what is needed.
+        guard PrivilegedAccessModel.shared.status != .needsApproval else {
+            phase = .failed(
+                "AutoConnect needs a one-time approval to start the VPN. Click Allow in the menu bar panel."
+            )
             return
         }
 
@@ -531,8 +578,6 @@ final class VPNController: ObservableObject {
             DiagnosticLog.write(
                 "target: \(profile.host), group \(profile.tunnelGroup.isEmpty ? "(none)" : profile.tunnelGroup)"
             )
-            DiagnosticLog.write("openconnect: \(profile.openconnectPath)")
-            try OpenConnectRunner.verifyBinary(at: profile.openconnectPath)
 
             // Step 1.
             report(.contactingGateway, generation: generation)
@@ -557,6 +602,8 @@ final class VPNController: ObservableObject {
             )
             self.login = login
             let ssoToken = try await login.obtainSSOToken()
+
+            rememberSignInHosts(login.visitedHosts)
 
             // Remember which identity provider this gateway uses, so Settings can offer that
             // site's saved password first. Nothing depends on it being right.
@@ -592,7 +639,7 @@ final class VPNController: ObservableObject {
             guard generation == connectGeneration else { return }
 
             report(.startingTunnel, generation: generation)
-            try startTunnel(
+            startTunnel(
                 sessionToken: complete.sessionToken,
                 serverCertHash: complete.serverCertHash
             )
@@ -619,19 +666,15 @@ final class VPNController: ObservableObject {
             }
             // A stale route makes the gateway unreachable, and the symptom is a timeout. Say what
             // is actually wrong, and exactly how to fix it, rather than blaming the network.
-            if let hint = staleRouteHint {
+            if staleRouteHint {
                 reportFailure(
-                    "The gateway could not be reached because a leftover route from a previous "
-                        + "session points at a gateway that no longer exists. Clear it "
-                        + "with:\n\(hint)",
+                    "The gateway could not be reached because AutoConnect could not clear a "
+                        + "route left by a previous VPN session.",
                     generation: generation
                 )
             } else {
                 reportFailure(error.description, generation: generation)
             }
-        } catch let error as OpenConnectRunner.RunnerError {
-            DiagnosticLog.write("openconnect error: \(error)")
-            reportFailure(error.description, generation: generation)
         } catch {
             // The type as well as the text: an unclassified error is the one case where the
             // sentence shown to the user is the least informative thing available.
@@ -667,32 +710,13 @@ final class VPNController: ObservableObject {
         }
     }
 
-    /// Clears the host route a previously crashed tunnel left pointing at a gateway that no longer
-    /// exists.
-    ///
-    /// Without this the gateway is unreachable and the failure reads as a timeout, which sends the
-    /// user looking at their network rather than at a leftover routing entry. Best effort: if the
-    /// route cannot be removed (no passwordless rule for it), the connect proceeds anyway and the
-    /// error path below explains what to run.
-    ///
-    /// Off the main actor: it runs `route`, which is the tool that once never returned, and on the
-    /// main thread that froze the whole app rather than one connect.
+    /// A crashed tunnel can leave a route pointing at an old local gateway.
     private func clearStaleGatewayRoute() async {
-        guard !isPreview else { return }
-
-        let host = profile.host.split(separator: ":").first.map(String.init) ?? profile.host
+        guard let host = URLComponents(string: "https://\(profile.host)/")?.host else { return }
         staleRouteHint = await Task.detached(priority: .userInitiated) {
-            Self.clearStaleRoute(to: host)
+            guard case .stale(let route) = RoutePreflight.check(address: host) else { return false }
+            return !RoutePreflight.clear(route)
         }.value
-    }
-
-    /// The command the user should run when the stale route could not be cleared, or nil.
-    private nonisolated static func clearStaleRoute(to host: String) -> String? {
-        guard case .stale(let route) = RoutePreflight.check(address: host) else { return nil }
-        if RoutePreflight.clear(route) { return nil }
-
-        // Remember it, so a subsequent failure can say what to do rather than blaming the network.
-        return RoutePreflight.deleteCommand(for: route.destination).joined(separator: " ")
     }
 
     /// Gathers what autofill needs, or nil when there is nothing useful to fill.
@@ -752,20 +776,50 @@ final class VPNController: ObservableObject {
         }
     }
 
-    private func startTunnel(sessionToken: String, serverCertHash: String) throws {
-        let runner = OpenConnectRunner(profile: profile)
+    private func startTunnel(sessionToken: String, serverCertHash: String) {
+        let runner = OpenConnectRunner()
         self.runner = runner
 
         runnerGeneration += 1
         let generation = runnerGeneration
-
         runner.onStateChange = { [weak self] state in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.apply(runnerState: state, generation: generation)
             }
         }
+        // openconnect reads the session cookie from stdin and never prints it, so its output is
+        // safe to keep; capped so a chatty line cannot bloat the file.
+        runner.onOutputLine = { line in
+            DiagnosticLog.write("openconnect: \(line.prefix(300))")
+        }
+        runner.starting()
 
-        try runner.connect(sessionToken: sessionToken, serverCertHash: serverCertHash)
+        // A tunnel says "connected" within seconds or not at all. Waiting on silence forever is
+        // what "Starting tunnel..." once looked like, so a minute without a word is reported
+        // rather than shown as progress.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard let self, self.runnerGeneration == generation,
+                  case .startingTunnel = self.phase
+            else { return }
+            DiagnosticLog.write("tunnel: no word from openconnect after 60s")
+            // Whatever the engine did, it is not trusted from here: take it down so the phase
+            // never says "failed" over a tunnel that is in fact holding the routes.
+            _ = self.teardownTunnelProcess()
+            self.reportFailure(
+                "The VPN engine did not report back. Quit and reopen AutoConnect, then try again.",
+                generation: self.connectGeneration
+            )
+        }
+
+        let tunnel = SudoTunnel(runner: runner)
+        sudoTunnel = tunnel
+        if let error = tunnel.start(
+            gateway: profile.host, serverCertHash: serverCertHash, sessionToken: sessionToken
+        ) {
+            DiagnosticLog.write("tunnel: \(error)")
+            runner.launchFailed(error)
+        }
     }
 
     private func apply(runnerState state: OpenConnectRunner.State, generation: Int) {
@@ -960,7 +1014,11 @@ final class VPNController: ObservableObject {
             phase = .reconnecting(live, reason: reason)
         }
 
-        teardownTunnelProcess()
+        if let error = teardownTunnelProcess() {
+            isRenewing = false
+            phase = .failed(error)
+            return
+        }
 
         connectTask?.cancel()
         connectTask = nil
@@ -979,19 +1037,24 @@ final class VPNController: ObservableObject {
     /// The adopted case is the one that was missing: an adopted tunnel has no child process to
     /// signal, so a renewal that only told the runner to stop left the old openconnect running and
     /// started a second one beside it.
-    private func teardownTunnelProcess() {
-        if let runner {
-            runner.disconnect()
-        } else if adoptedPID != nil {
-            // No child process to signal, so stop it the way the runner would: by its pid-file
-            // marker, which only this app's openconnect carries.
-            OpenConnectRunner.shutdownAdopted()
+    @discardableResult
+    private func teardownTunnelProcess() -> String? {
+        if let tunnel = sudoTunnel {
+            tunnel.stop()
+            sudoTunnel = nil
+        } else if let pid = adoptedPID, TunnelAdoption.isRunning(pid: pid) {
+            // A tunnel this app started in an earlier launch: no child process to signal, so the
+            // pid-file marker is the handle.
+            guard OpenConnectRunner.shutdownAdopted() else {
+                return "The VPN could not be disconnected. Quit AutoConnect to stop it."
+            }
         }
 
         discardRunner()
         adoptedPID = nil
         TunnelAdoption.forget()
         TunnelAdoption.cleanUp(pidFilePath: OpenConnectRunner.pidFilePath)
+        return nil
     }
 
     // MARK: - Watchdog
@@ -1162,28 +1225,67 @@ final class VPNController: ObservableObject {
     /// Watches for the network coming back, so a laptop waking on a different Wi-Fi restores the
     /// tunnel instead of sitting silently disconnected.
     private func startNetworkMonitorIfNeeded() {
-        guard pathMonitor == nil, !isPreview else { return }
+        guard pathMonitors.isEmpty, !isPreview else { return }
 
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor in
-                guard let self else { return }
-                // Recorded whatever the decision below is: the retry ladder reads this to tell an
-                // outage apart from a gateway that is refusing.
-                self.isNetworkAvailable = path.status == .satisfied
-
-                let shouldReconnect = self.policy.shouldReconnectOnNetworkChange(
-                    isNetworkAvailable: self.isNetworkAvailable,
-                    isTunnelUp: self.isConnected,
-                    wasConnectedBefore: self.userHasConnected,
-                    isAttemptInFlight: self.isAttemptInFlight,
-                    isTunnelSelfHealing: self.isTunnelSelfHealing
-                )
-                if shouldReconnect, self.autoReconnect { self.triggerReconnect() }
+        // One monitor per kind of real adapter, each pinned to its own interface type. A monitor
+        // on the default path counted the VPN's utun as the network, so with Wi-Fi gone it read
+        // "satisfied" for most of a minute; one that merely excluded utun read "lost" the moment
+        // a connect moved the default route onto the tunnel. A monitor with a required interface
+        // type ignores the default route altogether and says only whether that adapter works.
+        for type in [NWInterface.InterfaceType.wifi, .wiredEthernet, .cellular] {
+            let monitor = NWPathMonitor(requiredInterfaceType: type)
+            monitor.pathUpdateHandler = { [weak self] path in
+                let up = path.status == .satisfied
+                Task { @MainActor in self?.adapter(type, isUp: up) }
             }
+            monitor.start(queue: DispatchQueue(label: "autoconnect.network"))
+            pathMonitors.append(monitor)
         }
-        monitor.start(queue: DispatchQueue(label: "autoconnect.network"))
-        pathMonitor = monitor
+    }
+
+    private var adaptersUp: [NWInterface.InterfaceType: Bool] = [:]
+    private var lossConfirmation: Task<Void, Never>?
+
+    private func adapter(_ type: NWInterface.InterfaceType, isUp: Bool) {
+        adaptersUp[type] = isUp
+        let available = adaptersUp.values.contains(true)
+
+        if available {
+            lossConfirmation?.cancel()
+            lossConfirmation = nil
+            applyNetwork(available: true)
+            return
+        }
+
+        // A loss has to last a moment before it counts: adapters hand over (Wi-Fi to Ethernet,
+        // a hotspot re-associating) with a gap of a few hundred milliseconds, and treating that
+        // as a drop would put the block up over a network that never really went.
+        guard lossConfirmation == nil, isNetworkAvailable else { return }
+        lossConfirmation = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let self, !Task.isCancelled else { return }
+            self.lossConfirmation = nil
+            if !self.adaptersUp.values.contains(true) { self.applyNetwork(available: false) }
+        }
+    }
+
+    private func applyNetwork(available: Bool) {
+        if available != isNetworkAvailable {
+            DiagnosticLog.write("network: \(available ? "back" : "lost")")
+            networkChanged(available: available)
+        }
+        // Recorded whatever the decision below is: the retry ladder reads this to tell an
+        // outage apart from a gateway that is refusing.
+        isNetworkAvailable = available
+
+        let shouldReconnect = policy.shouldReconnectOnNetworkChange(
+            isNetworkAvailable: isNetworkAvailable,
+            isTunnelUp: isConnected,
+            wasConnectedBefore: userHasConnected,
+            isAttemptInFlight: isAttemptInFlight,
+            isTunnelSelfHealing: isTunnelSelfHealing
+        )
+        if shouldReconnect, autoReconnect { triggerReconnect() }
     }
 
     // MARK: - Disconnect
@@ -1210,12 +1312,13 @@ final class VPNController: ObservableObject {
         login?.cancel()
         login = nil
 
+        connectGeneration += 1
         connectTask?.cancel()
         connectTask = nil
 
-        teardownTunnelProcess()
+        let stopError = teardownTunnelProcess()
         stopClock()
-        phase = .idle
+        phase = stopError.map(Phase.failed) ?? .idle
     }
 
     /// Dismisses a settled failure. `.retrying` is deliberately not dismissable: the X would have
@@ -1223,6 +1326,122 @@ final class VPNController: ObservableObject {
     /// beside it already turns them off honestly.
     func clearError() {
         if case .failed = phase { phase = .idle }
+    }
+
+    // MARK: - Network drops
+
+    private static let networkDroppedReason = "The network connection dropped."
+
+    /// Says so the moment the uplink goes, rather than when openconnect notices.
+    ///
+    /// A tunnel cannot carry anything without the adapter under it, so "Connected" is already
+    /// untrue; moving to reconnecting here is also what puts the kill switch up before any app
+    /// gets the chance to go out on its own when the network returns. openconnect's own
+    /// reconnect still does the work, and its output moves the phase on from here.
+    private func networkChanged(available: Bool) {
+        if !available, case .connected(let tunnel) = phase {
+            phase = .reconnecting(tunnel, reason: Self.networkDroppedReason)
+            return
+        }
+
+        // Back again, and openconnect never noticed: a short outage can leave its connection
+        // intact, in which case it prints nothing and the phase would stay "reconnecting" over
+        // a tunnel that is fine. Give it a moment to speak, then trust its own state.
+        guard available, case .reconnecting(_, let reason) = phase,
+              reason == Self.networkDroppedReason
+        else { return }
+        let generation = runnerGeneration
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, self.runnerGeneration == generation,
+                  case .reconnecting(_, let reason) = self.phase,
+                  reason == Self.networkDroppedReason,
+                  case .connected(let tunnel) = self.runner?.state
+            else { return }
+            DiagnosticLog.write("network: back, and the tunnel survived the outage")
+            self.phase = .connected(tunnel)
+        }
+    }
+
+    // MARK: - Kill switch
+
+    private var killSwitchState: KillSwitch.State {
+        switch phase {
+        case .idle: return .idle
+        case .connected: return .connected
+        case .failed: return .failed
+        default: return .reconnecting
+        }
+    }
+
+    /// Makes the block match the phase. Called on every phase change and when the switch moves.
+    private func updateKillSwitch(refresh: Bool = false) {
+        guard !isPreview else { return }
+
+        // Tied to reconnecting: with it off a drop just ends, and there is no gap to cover.
+        let block = KillSwitch.shouldBlock(
+            enabled: killSwitchEnabled && autoReconnect,
+            hadTunnel: userHasConnected,
+            state: killSwitchState
+        )
+
+        // Logged only when the answer changes, with every input behind it, so a test of the
+        // kill switch can be read back afterwards: why it blocked, or why it did not.
+        if block != killSwitchWanted {
+            DiagnosticLog.write(
+                "kill switch: \(block ? "block" : "unblock") "
+                    + "(switch \(killSwitchEnabled ? "on" : "off"), "
+                    + "reconnect \(autoReconnect ? "on" : "off"), "
+                    + "had tunnel \(userHasConnected ? "yes" : "no"), state \(killSwitchState))"
+            )
+        }
+
+        if block {
+            guard !killSwitchWanted || refresh else { return }
+            killSwitchWanted = true
+            // The panel line waits for the helper to confirm the block. It must never claim a
+            // block that is not in place; the block itself goes up with no DNS on the way, so
+            // the confirmation follows the drop by a fraction of a second.
+            killSwitch.engage(hosts: killSwitchHosts) { [weak self] blocked in
+                guard let self, self.killSwitchWanted else { return }
+                self.isBlockingInternet = blocked
+            }
+        } else if killSwitchWanted || isBlockingInternet {
+            killSwitchWanted = false
+            killSwitch.release { [weak self] restored in
+                guard let self, !self.killSwitchWanted else { return }
+                if restored { self.isBlockingInternet = false }
+            }
+        }
+    }
+
+    /// For quitting: nothing will be left running to lift the block afterwards.
+    func releaseKillSwitchNow() {
+        guard !isPreview else { return }
+        killSwitchWanted = false
+        isBlockingInternet = false
+        killSwitch.releaseNow()
+    }
+
+    /// The gateway and every host the sign-in has loaded from: the reconnect has to reach both.
+    private var killSwitchHosts: [String] {
+        let gateway = URLComponents(string: "https://\(profile.host)/")?.host ?? profile.host
+        return [gateway.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))]
+            + signInHosts(for: profile.id)
+    }
+
+    private func signInHosts(for id: UUID) -> [String] {
+        let all = UserDefaults.standard.dictionary(forKey: Self.signInHostsKey) as? [String: [String]]
+        return all?[id.uuidString] ?? []
+    }
+
+    private func rememberSignInHosts(_ seen: Set<String>) {
+        var all = UserDefaults.standard.dictionary(forKey: Self.signInHostsKey) as? [String: [String]] ?? [:]
+        let known = all[profile.id.uuidString] ?? []
+        let merged = KillSwitch.mergeSignInHosts(known, seen.sorted())
+        guard merged != known else { return }
+        all[profile.id.uuidString] = merged
+        UserDefaults.standard.set(all, forKey: Self.signInHostsKey)
     }
 
     // MARK: - Clock

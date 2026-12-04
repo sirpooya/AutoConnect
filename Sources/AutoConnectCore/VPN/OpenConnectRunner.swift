@@ -1,8 +1,8 @@
 import Foundation
 
-/// Spawns and supervises the `openconnect` process, and turns its chatter into state.
+/// Turns the privileged helper's OpenConnect output into tunnel state.
 ///
-/// openconnect needs root to create the `utun` device, so it is launched through `sudo`. The
+/// The privileged helper runs openconnect and sends its output to this state machine. The
 /// session token goes in on stdin (`--cookie-on-stdin`) rather than as an argument, so it never
 /// appears in the process list.
 public final class OpenConnectRunner {
@@ -365,14 +365,15 @@ public final class OpenConnectRunner {
     // MARK: - Lifecycle
 
     /// Called on the main actor whenever the state changes.
+    /// Every line openconnect prints, for the diagnostic log. Without it a connect that stalls
+    /// after the engine starts leaves nothing behind to say where.
+    public var onOutputLine: (@Sendable (String) -> Void)?
     public var onStateChange: (@Sendable (State) -> Void)?
 
-    private let profile: VPNProfile
-    private var process: Process?
     private var tunnel = Tunnel()
+    private var pendingOutput = Data()
 
     /// Last few output lines, kept so a process that exits without ever connecting can say why.
-    /// sudo's refusal goes to stderr and matches no event, so without this the failure is silent.
     private var recentOutput: [String] = []
     private static let recentOutputLimit = 6
 
@@ -383,79 +384,37 @@ public final class OpenConnectRunner {
         }
     }
 
-    public init(profile: VPNProfile) {
-        self.profile = profile
-    }
+    public init() {}
 
-    /// Whether the openconnect this runner started is still alive.
-    ///
-    /// The state machine follows openconnect's output, and output simply stops arriving when the
-    /// process dies. This is the direct question, for the watchdog that has to tell a tunnel which
-    /// is merely quiet from one that is not there any more.
-    public var isRunning: Bool { process?.isRunning ?? false }
+    public private(set) var isRunning = false
 
-    /// Brings up the tunnel. `sessionToken` is written to stdin and not retained.
-    ///
-    /// Requires a passwordless sudo rule for the openconnect binary, otherwise sudo will block
-    /// waiting for a password that no one can type.
-    public func connect(sessionToken: String, serverCertHash: String) throws {
-        guard process == nil else { throw RunnerError.alreadyRunning }
-        try Self.verifyBinary(at: profile.openconnectPath)
-
+    public func starting() {
+        isRunning = true
         tunnel = Tunnel()
         state = .connecting
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = ["-n"] + Self.arguments(
-            profile: profile,
-            serverCertHash: serverCertHash
-        )
-
-        let output = Pipe()
-        let input = Pipe()
-        process.standardOutput = output
-        process.standardError = output
-        process.standardInput = input
-
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-                self?.remember(line: String(line))
-                self?.handle(line: String(line))
-            }
-        }
-
-        process.terminationHandler = { [weak self] _ in
-            self?.handleTermination()
-        }
-
-        do {
-            try process.run()
-        } catch {
-            state = .failed(RunnerError.launchFailed(error.localizedDescription).description)
-            throw RunnerError.launchFailed(error.localizedDescription)
-        }
-
-        self.process = process
-
-        // openconnect reads the cookie from stdin, then expects the pipe to close.
-        input.fileHandleForWriting.write(Data((sessionToken + "\n").utf8))
-        try? input.fileHandleForWriting.close()
     }
 
-    /// Tears the tunnel down. openconnect runs as root, so the signal has to come from sudo too.
-    ///
-    /// Scoped to this app's own process via the pid-file marker, so an openconnect the user
-    /// started themselves is left alone.
-    public func disconnect() {
-        guard let process, process.isRunning else {
-            state = .disconnected
-            return
+    /// Pipe and XPC message boundaries can arrive between bytes of the same line.
+    public func receive(_ data: Data) {
+        pendingOutput.append(data)
+        while let newline = pendingOutput.firstIndex(of: 10) {
+            receiveLine(pendingOutput.prefix(upTo: newline))
+            pendingOutput.removeSubrange(...newline)
         }
+        // Keep a malformed or excessively long line from growing the buffer without limit.
+        if pendingOutput.count > 128 * 1024 { pendingOutput.removeAll() }
+    }
 
-        BoundedProcess.run("/usr/bin/sudo", ["-n"] + Self.shutdownArguments())
+    private func receiveLine(_ data: Data) {
+        let line = String(decoding: data, as: UTF8.self)
+        onOutputLine?(line)
+        remember(line: line)
+        handle(line: line)
+    }
+
+    public func launchFailed(_ message: String) {
+        isRunning = false
+        state = .failed(message)
     }
 
     // MARK: - Internals
@@ -529,13 +488,15 @@ public final class OpenConnectRunner {
         }
     }
 
-    private func handleTermination() {
-        let status = process?.terminationStatus ?? 0
-        process = nil
+    public func exited(status: Int32) {
+        isRunning = false
+        if !pendingOutput.isEmpty {
+            receiveLine(pendingOutput)
+            pendingOutput.removeAll()
+        }
 
         // A clean exit after being connected is a normal disconnect. Anything else is a failure,
-        // and it must say something: an exit that drops silently to "not connected" is how a
-        // missing sudo rule looked like nothing happening at all.
+        // and it must say something so an unexpected early exit is visible in the panel.
         switch state {
         case .failed:
             break
@@ -559,13 +520,6 @@ public final class OpenConnectRunner {
     /// Turns an exit before the tunnel ever came up into something actionable.
     public func explainEarlyExit(status: Int32) -> String {
         let output = recentOutput.joined(separator: " ")
-
-        // The overwhelmingly common case, and the one that used to be invisible.
-        if output.contains("sudo:") || output.contains("password is required") {
-            return "openconnect needs administrator rights to create the tunnel, and no "
-                + "passwordless sudo rule covers \(profile.openconnectPath). Settings has the "
-                + "exact command to install one, ready to copy."
-        }
 
         if output.isEmpty {
             return "openconnect exited immediately (status \(status)) without saying why."

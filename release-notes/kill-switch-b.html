@@ -1,0 +1,41 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:1040px;height:200px;overflow:hidden}
+body{font-family:-apple-system,"SF Pro Display",system-ui,sans-serif;color:#fff;
+ background:radial-gradient(820px 340px at 50% 50%,#ffab55 0%,#ec7a30 55%,#c25618 100%);position:relative}
+.grid{position:absolute;inset:0;background-image:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2256%22%20height%3D%2256%22%20viewBox%3D%220%200%2056%2056%22%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22%23fff%22%20stroke-opacity%3D%22.16%22%20stroke-width%3D%221.6%22%20stroke-linecap%3D%22round%22%3E%3Cg%20transform%3D%22translate%286%206%29%20scale%28.75%29%22%3E%3Crect%20x%3D%225%22%20y%3D%2211%22%20width%3D%2214%22%20height%3D%2210%22%20rx%3D%222.5%22%20fill%3D%22%23fff%22%20fill-opacity%3D%22.16%22%20stroke%3D%22none%22/%3E%3Cpath%20d%3D%22M8%2011V8a4%204%200%200%201%208%200v3%22/%3E%3C/g%3E%3Cg%20transform%3D%22translate%2834%2034%29%20scale%28.75%29%22%3E%3Crect%20x%3D%225%22%20y%3D%2211%22%20width%3D%2214%22%20height%3D%2210%22%20rx%3D%222.5%22%20fill%3D%22%23fff%22%20fill-opacity%3D%22.16%22%20stroke%3D%22none%22/%3E%3Cpath%20d%3D%22M8%2011V8a4%204%200%200%201%208%200v3%22/%3E%3C/g%3E%3C/g%3E%3C/svg%3E");background-size:100px 100px;mask-image:radial-gradient(720px 300px at 50% 50%,#000 30%,transparent 80%)}
+.copy{position:absolute;left:120px;top:0;bottom:0;width:640px;display:flex;flex-direction:column;justify-content:center}
+.tag{display:inline-flex;align-self:flex-start;gap:10px;align-items:center;font-size:22px;font-weight:600;letter-spacing:.02em;color:#9fb4ff;background:rgba(120,145,255,.12);border:1px solid rgba(140,165,255,.25);padding:10px 18px;border-radius:999px;margin-bottom:36px}
+h1{font-size:76px;line-height:1.04;font-weight:700;letter-spacing:-.025em}
+h1 span{color:#ffb547}
+p{margin-top:30px;font-size:28px;line-height:1.45;color:rgba(255,255,255,.62);max-width:560px}
+.stage{position:absolute;left:695px;top:50%;width:482px;height:0;transform:translate(-50%,-50%) scale(.72)}
+.panel{position:absolute;left:0;top:0;transform:translateY(-50%);width:482px;border-radius:26px;padding:28px 30px;
+ background:linear-gradient(180deg,rgba(28,30,44,.92),rgba(22,24,36,.92));border:1px solid rgba(255,255,255,.14);
+ box-shadow:0 40px 90px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.12);backdrop-filter:blur(30px)}
+.row{display:flex;align-items:center;gap:16px}
+.icon{width:56px;height:56px;border-radius:15px;background:rgba(255,255,255,.08);display:grid;place-items:center}
+.title{font-size:25px;font-weight:600}
+.sub{font-size:21px;color:rgba(255,255,255,.5);margin:6px 0 0 20px}.sub b{color:#ff5a52;font-weight:600}
+.status{font-size:25px;font-weight:600;color:rgba(255,255,255,.85);display:flex;align-items:center;gap:9px}
+.dot{width:11px;height:11px;border-radius:50%;background:#ffb547}
+.switch{margin-left:auto;width:62px;height:36px;border-radius:18px;background:#3d7bff;position:relative}
+.switch:after{content:"";position:absolute;right:3px;top:3px;width:30px;height:30px;border-radius:50%;background:#fff}
+.sep{height:1px;background:rgba(255,255,255,.1);margin:24px 0}
+.block{display:flex;align-items:center;gap:14px;font-size:21px;font-weight:600;color:#ffcf85;background:rgba(255,181,71,.1);border:1px solid rgba(255,181,71,.28);border-radius:14px;padding:14px 18px}
+.block small{display:block;font-weight:400;font-size:17px;color:rgba(255,255,255,.5);margin-top:3px}
+svg.flow{position:absolute;left:0;top:300px}
+.lbl{font-size:18px;fill:rgba(255,255,255,.55);font-family:-apple-system,system-ui}
+.pref{position:absolute;left:164px;top:50%;transform:translateY(-50%);width:334px;white-space:nowrap;gap:10px;display:flex;align-items:center;justify-content:space-between;padding:19px 14px 19px 16px;border-radius:13px;background:#f4f4f6;box-shadow:0 18px 40px rgba(120,45,0,.28);font-size:15px;color:#1d1d1f;letter-spacing:-.01em}.pref span{flex:1}.pref svg{flex:none}
+.pref i{width:46px;height:26px;border-radius:13px;background:#2f7bf6;position:relative;flex:none}.pref i:after{content:"";position:absolute;right:2px;top:2px;width:30px;height:22px;border-radius:11px;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+</style></head><body>
+<div class="pref"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#6e6e73" stroke-width="2.2" stroke-linecap="round"><rect x="5" y="11" width="14" height="10" rx="2.5" fill="#6e6e73" stroke="none"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>Block internet while reconnecting</span><i></i></div>
+<div class="stage">
+ <div class="panel"><svg style="position:absolute;left:50%;top:-17px;transform:translateX(-50%)" width="40" height="18" viewBox="0 0 40 18"><path d="M0 18 L17 2 Q20 -1 23 2 L40 18 Z" fill="rgba(28,30,44,.92)"/><path d="M0 17.5 L17 1.5 Q20 -1.5 23 1.5 L40 17.5" fill="none" stroke="rgba(255,255,255,.14)" stroke-width="1"/></svg>
+  <div class="row">
+   <div><div class="status"><span class="dot"></span>Reconnecting…</div><div class="sub"><b>Internet blocked</b></div></div>
+  </div>
+ </div>
+ 
+</div>
+</body></html>

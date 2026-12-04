@@ -28,12 +28,15 @@ public enum BoundedProcess {
         _ path: String,
         _ arguments: [String],
         capture: Capture = .nothing,
+        input: Data? = nil,
         timeout: TimeInterval = defaultTimeout
     ) -> Result? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
+
+        let inputPipe = input.map { _ in Pipe() }
+        process.standardInput = inputPipe ?? FileHandle.nullDevice
 
         let pipe: Pipe?
         switch capture {
@@ -60,6 +63,13 @@ public enum BoundedProcess {
             try process.run()
         } catch {
             return nil
+        }
+
+        // Written and closed straight away: the tools fed this way read a short ruleset to EOF,
+        // far below the pipe buffer, so the write cannot block on a reader that is not reading.
+        if let inputPipe, let input {
+            try? inputPipe.fileHandleForWriting.write(contentsOf: input)
+            try? inputPipe.fileHandleForWriting.close()
         }
 
         // Drained off the waiting thread, or a tool that fills the pipe buffer blocks on its write

@@ -34,8 +34,8 @@ Each tag on [Releases](https://github.com/sirpooya/AutoConnect/releases) carries
 `AutoConnect-<version>.zip` built by GitHub Actions from a clean checkout. It is universal, so it
 runs on Apple Silicon and Intel.
 
-It is **ad-hoc signed and not notarised**, because there is no Developer ID certificate for this
-project. macOS quarantines whatever a browser downloads, so clear that flag once:
+The published releases are **ad-hoc signed and not notarised**. macOS quarantines browser
+downloads of these releases, so clear that flag once:
 
 ```bash
 unzip AutoConnect-1.2.0.zip
@@ -55,15 +55,8 @@ checks daily in the background. That download is verified against a signing key 
 than by Apple, so the version you get is the one that was built and signed here even though the zip
 is unnotarised. See [Updates](#updates).
 
-You also need `openconnect`:
-
-```bash
-brew install openconnect
-```
-
-The app looks for it at `/opt/homebrew/bin/openconnect`. If yours is somewhere else, an Intel
-Homebrew prefix or MacPorts for instance, Settings > General shows the missing-binary row with a
-Locate button, and no reinstall is needed.
+The bundled OpenConnect and the one-time password setup are in the current source. Published
+versions before them use the VPN setup instructions for their release.
 
 ## Build and run
 
@@ -72,6 +65,9 @@ swift test              # 224 tests, including every RFC 6238 Appendix B vector
 ./Scripts/make-app.sh   # produces build/AutoConnect.app, signed
 open build/AutoConnect.app
 ```
+
+The build downloads and verifies the bundled VPN components the first time. Once the app is
+open, click **Allow…** in the menu bar panel and enter your Mac password once. See [Administrator access](#administrator-access).
 
 For a build with the tuning playground and its footer button:
 
@@ -96,9 +92,9 @@ lock icon in the menu bar.
 
 ### Signing
 
-`make-app.sh` signs with the first `Apple Development` identity it finds, falling back to an
-ad-hoc signature. Keep the identity stable: re-signing with a different one makes macOS re-prompt
-for Keychain access, since the item ACLs are tied to the code signature.
+`make-app.sh` uses the first `Apple Development` identity it finds. Keep the identity stable so
+macOS keeps recognising the app for Keychain access. An ad-hoc build works too, VPN included:
+the one-time setup needs no signature.
 
 Override it explicitly if needed:
 
@@ -309,10 +305,10 @@ Settings (Cmd+comma, or the footer button) configures everything; nothing is har
 | Password | Stored in the Keychain, never in a plist |
 | OTP from | Which authenticator account supplies the one-time code |
 | Reconnect automatically | Renews before expiry, restores after a drop or network change |
+| Block internet while reconnecting | Pauses internet access while AutoConnect restores the VPN |
 | Notify on VPN status changes | Banners for connect, disconnect, and trouble. Off until switched on |
 | Launch at login | Registers a login item via `SMAppService` |
-| Binary | Path to openconnect. When it is missing, the row offers Locate and the install command to copy |
-| Passwordless sudo rule | The exact drop-in to paste in Terminal, built from the paths this build launches |
+| openconnect | Shows the version bundled with AutoConnect |
 
 Connecting runs four steps: ask the gateway how to authenticate, log in through a `WKWebView` this
 app owns, trade the resulting SAML token for a session token, then hand that to `openconnect` over
@@ -345,34 +341,31 @@ identifier, `UNUserNotificationCenter` would trap, and the app says so instead.
 
 ### Two safety properties worth knowing
 
-**Shutdown cannot touch another openconnect.** The tunnel is started with
-`--pid-file /tmp/autoconnect-openconnect.pid` and stopped by matching that path, so an openconnect you
-started yourself in a terminal is never a target. A test asserts the kill pattern contains no bare
-process-name match.
+**AutoConnect shuts down its own tunnel.** Its OpenConnect carries a pid-file marker, and shutdown
+matches only that, so an OpenConnect you started yourself is left alone.
 
 **Autofill never fails closed.** The injected script reports what the page is asking for and the
 app answers with one value; the password is only ever sent to an HTTPS origin reached by following
 redirects from the gateway's own login URL. When a field cannot be found, or the page reports an
 error, autofill stops and the window stays open for you to finish by hand.
 
-### Root privilege
+### Administrator access
 
-openconnect needs root to create the tunnel device. Either accept a password prompt per connect, or
-install a narrowly scoped sudoers rule. Settings > General has the whole command on a Copy button,
-built from your user name and the binary path this build will actually launch, which is the form to
-prefer: a rule typed from the README covers the wrong path as soon as either differs.
+Two things need administrator rights: starting the VPN (creating the tunnel and routing traffic
+and DNS through it) and **Block internet while reconnecting**. One approval covers both.
 
-```
-sudo sh -c 'echo "pooya ALL=(root) NOPASSWD: /opt/homebrew/bin/openconnect, /usr/bin/pkill -INT -f /tmp/autoconnect-openconnect.pid" > /etc/sudoers.d/autoconnect.tmp && visudo -cf /etc/sudoers.d/autoconnect.tmp && chmod 440 /etc/sudoers.d/autoconnect.tmp && mv /etc/sudoers.d/autoconnect.tmp /etc/sudoers.d/autoconnect'
-```
+Until it is set up, the menu bar panel shows this in place of the VPN row. Click **Allow…** and
+enter your Mac password once. That installs the bundled OpenConnect in
+`/Library/PrivilegedHelperTools/AutoConnect`, where only root can change it, and a sudo rule at
+`/etc/sudoers.d/autoconnect` covering exactly what AutoConnect runs: that OpenConnect, stopping
+it, clearing a stale route, and the block's `pfctl` commands. Updates don't ask again unless they
+bring a new OpenConnect.
 
-It stages the file under a name sudo ignores (any name in `sudoers.d` containing a dot), validates
-it with `visudo -c`, and only then moves it into place, because a malformed drop-in breaks sudo for
-the whole machine rather than just this app. Remove it with `sudo rm /etc/sudoers.d/autoconnect`.
+The tradeoff: anything running as you can use that rule to start OpenConnect as root. Remove it
+any time with `sudo rm /etc/sudoers.d/autoconnect`.
 
-Be aware of what that buys: openconnect can run arbitrary scripts via `--script`, so the rule is
-effectively passwordless root for anything running as you. Replacing it with a privileged helper is
-the remaining optional phase.
+The reconnect block allows DNS, DHCP, local network traffic, and the gateway and sign-in hosts.
+Internet access resumes when the VPN is back or you disconnect.
 
 ## Verifying correctness
 

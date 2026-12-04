@@ -93,8 +93,7 @@ struct AboutTab: View {
 
         SettingsFootnote(
             text: updates.isAvailable
-                ? "Once a day, in the background, and never while the tunnel is up: installing an "
-                    + "update restarts the app, which would take the connection down with it."
+                ? "Checks daily when the VPN is disconnected."
                 : "Updates need the packaged app. An unpackaged build has no Info.plist, so there "
                     + "is no feed to read."
         )
@@ -118,7 +117,7 @@ struct AboutTab: View {
             SettingsDivider()
             SettingsRow(title: "Connection log") {
                 HStack(spacing: 12) {
-                    Button("Copy") {
+                    Button("Copy to Clipboard") {
                         DiagnosticLog.copyReport()
                         didCopyLog = true
                         Task {
@@ -129,12 +128,6 @@ struct AboutTab: View {
                     // linkColor, not accentColor: the link style draws its siblings in it, and
                     // the two blues differ.
                     .foregroundStyle(didCopyLog ? Color.green : Color(nsColor: .linkColor))
-
-                    // Buttons rather than Links: building the URL reads the log from disk, and a
-                    // Link would do that on every layout pass instead of on the click.
-                    Button("Report with log") {
-                        NSWorkspace.shared.open(DiagnosticLog.issueURL())
-                    }
                 }
                 .buttonStyle(.link)
                 .font(.system(size: 12))
