@@ -14,6 +14,41 @@
         <description>Most recent changes to AutoConnect.</description>
         <language>en</language>
         <item>
+            <title>1.12.0</title>
+            <pubDate>Fri, 04 Dec 2026 19:16:50 +0000</pubDate>
+            <sparkle:version>20</sparkle:version>
+            <sparkle:shortVersionString>1.12.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+<p><strong>New: Block internet while reconnecting.</strong> If the VPN drops, no app can go online until AutoConnect has it back. Plus: no more Terminal commands to set AutoConnect up.</p>
+<p><img src="https://raw.githubusercontent.com/sirpooya/AutoConnect/v1.12.0/release-notes/kill-switch-b.jpg" alt="Block internet while reconnecting" style="display:block;width:100%;height:auto;border-radius:10px;margin:4px 0 12px"></p>
+<h3>Added</h3>
+<ul>
+<li><strong>Block internet while reconnecting.</strong> Turn it on in Settings &gt; General. If the VPN drops, nothing can reach the internet until AutoConnect has the tunnel back, so no app goes online without the VPN. The block lifts the moment the tunnel returns or you disconnect.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+<li>No more Terminal commands. AutoConnect now includes OpenConnect. The first time, the menu bar panel asks you to click Allow and enter your Mac password once; that sets up both connecting and blocking, and updates don't ask again.</li>
+<li>Simpler Settings: shorter notes for reconnects, notifications and updates, and the OpenConnect version has moved to the bottom of General.</li>
+<li>The connection log now includes what OpenConnect printed, so a connect that stalls shows where. Its copy button in About now reads Copy to Clipboard.</li>
+<li>AutoConnect notices a dropped network straight away and shows Reconnecting within a second, instead of up to a minute later.</li>
+</ul>
+<h3>Removed</h3>
+<ul>
+<li>The Report Issue button under a connection error and the Report with log button in About. Copy Log is still there.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+<li>Connecting no longer tries to write the VPN's DNS servers into your Wi-Fi or Ethernet settings, or blank them out on disconnect. VPN DNS is still set the normal way and works as before.</li>
+</ul>
+            ]]></description>
+            <enclosure
+                url="https://github.com/sirpooya/AutoConnect/releases/download/v1.12.0/AutoConnect-1.12.0.zip"
+                length="9921328"
+                type="application/octet-stream"
+                sparkle:edSignature="H1kirU7vLiWmfYsOtTijBTAul7WhKnbqLFQ2ujavSC4a8LY8MGM1sxKMA41IJIg3bjPavjZ15GgIZkfg2Q1yDw==" />
+        </item>
+        <item>
             <title>1.10.0</title>
             <pubDate>Wed, 28 Oct 2026 16:51:00 +0000</pubDate>
             <sparkle:version>19</sparkle:version>
