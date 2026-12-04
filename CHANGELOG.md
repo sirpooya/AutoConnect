@@ -10,6 +10,8 @@ section when a release is cut.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-04
+
 > **New: Block internet while reconnecting.** If the VPN drops, no app can go online until AutoConnect has it back. Plus: no more Terminal commands to set AutoConnect up.
 
 ![Block internet while reconnecting](release-notes/kill-switch-b.jpg)
