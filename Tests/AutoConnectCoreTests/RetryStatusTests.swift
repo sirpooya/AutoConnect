@@ -97,7 +97,7 @@ final class RetryStatusTests: XCTestCase {
             shown.append(consecutiveFailures + 1)
         }
 
-        XCTAssertEqual(shown, [2, 3, 4, 5, 6])
+        XCTAssertEqual(shown, Array(2...policy.maxConsecutiveFailures))
         XCTAssertEqual(shown.last, policy.maxConsecutiveFailures)
     }
 }

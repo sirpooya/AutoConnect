@@ -10,6 +10,10 @@ section when a release is cut.
 
 ## [Unreleased]
 
+### Fixed
+- The menu bar panel no longer flashes the Allow prompt for a moment when the app is already set up.
+- Reconnecting after a drop no longer sits waiting: retries start after 5 seconds instead of 30, never wait more than two minutes, and start at once when the network comes back.
+
 ## [1.12.0] - 2026-12-04
 
 > **New: Block internet while reconnecting.** If the VPN drops, no app can go online until AutoConnect has it back. Plus: no more Terminal commands to set AutoConnect up.

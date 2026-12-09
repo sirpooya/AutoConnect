@@ -15,13 +15,16 @@ final class PrivilegedAccessModel: ObservableObject {
     static let shared = PrivilegedAccessModel()
 
     enum Status: Equatable {
+        /// Not answered yet. Treated as allowed for display: assuming the opposite flashed the
+        /// Allow prompt for a moment on every launch of an app that was already set up.
+        case checking
         case ready
         case needsApproval
         /// Running outside a bundle (`swift run`), where there is no engine to install.
         case unavailable
     }
 
-    @Published private(set) var status: Status = .needsApproval
+    @Published private(set) var status: Status = .checking
     @Published private(set) var errorMessage: String?
     @Published private(set) var isInstalling = false
 

@@ -1270,6 +1270,7 @@ final class VPNController: ObservableObject {
     }
 
     private func applyNetwork(available: Bool) {
+        let cameBack = available && !isNetworkAvailable
         if available != isNetworkAvailable {
             DiagnosticLog.write("network: \(available ? "back" : "lost")")
             networkChanged(available: available)
@@ -1286,6 +1287,24 @@ final class VPNController: ObservableObject {
             isTunnelSelfHealing: isTunnelSelfHealing
         )
         if shouldReconnect, autoReconnect { triggerReconnect() }
+        if cameBack { hurryQueuedRetry() }
+    }
+
+    /// A network that comes back while a retry is counting down cuts the wait short.
+    ///
+    /// The backoff exists for a gateway that refuses, not for one that was unreachable, and the
+    /// attempt it delays is the one most likely to succeed now. Only a real return counts, never
+    /// any path update: a failed attempt's own teardown moves routes too, and answering that would
+    /// spend the ladder in seconds.
+    private func hurryQueuedRetry() {
+        guard !isPreview, isRetryScheduled, let deadline = retryDeadline,
+              deadline.timeIntervalSinceNow > policy.networkSettleDelay
+        else { return }
+        var reason: String?
+        if case .retrying(let status) = phase { reason = status.reason }
+        DiagnosticLog.write("network: back, retrying now instead of waiting out the backoff")
+        cancelRenewal()
+        scheduleRetry(after: policy.networkSettleDelay, reason: reason)
     }
 
     // MARK: - Disconnect

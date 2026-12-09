@@ -5,12 +5,12 @@ import Foundation
 /// This exists because "down but still trying" had no state of its own. `Phase.reconnecting`
 /// carries a live tunnel, so it only covers openconnect healing a tunnel that is still there;
 /// once the tunnel was gone the app fell back to `.failed`, which is a settled state by design:
-/// red dot, no shimmer, an error with a dismiss button. The backoff ladder climbs to ten minutes
+/// red dot, no shimmer, an error with a dismiss button. The backoff ladder climbs to two minutes
 /// between attempts, and with no network at all nothing is scheduled until the monitor reports a
 /// path, so the panel could sit on "Failed" for a quarter of an hour while the app was working.
 ///
-/// The countdown is what makes it legible. The attempt number changes once every thirty to six
-/// hundred seconds, so a bare counter looks as frozen as "Failed" did; seconds ticking down are
+/// The countdown is what makes it legible. The attempt number changes once every five to a
+/// hundred and twenty seconds, so a bare counter looks as frozen as "Failed" did; seconds ticking down are
 /// the part that says the app is alive. Pure and here rather than in the view so the wording is
 /// tested, the same reason `StatusNotificationPolicy` lives in this module.
 public struct RetryStatus: Equatable, Sendable {

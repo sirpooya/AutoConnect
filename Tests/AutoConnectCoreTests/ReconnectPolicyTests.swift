@@ -46,8 +46,8 @@ final class ReconnectPolicyTests: XCTestCase {
     // MARK: - Backoff
 
     func testBackoffDoubles() {
-        XCTAssertEqual(policy.decideAfterFailure(consecutiveFailures: 1), .reconnect(after: 30))
-        XCTAssertEqual(policy.decideAfterFailure(consecutiveFailures: 2), .reconnect(after: 60))
+        XCTAssertEqual(policy.decideAfterFailure(consecutiveFailures: 1), .reconnect(after: 5))
+        XCTAssertEqual(policy.decideAfterFailure(consecutiveFailures: 2), .reconnect(after: 10))
     }
 
     /// The point of a cap: a gateway that is down must not be retried forever.
@@ -115,7 +115,7 @@ final class ReconnectPolicyTests: XCTestCase {
             return delay
         }
 
-        XCTAssertEqual(delays, [30, 60, 120, 240, 480])
+        XCTAssertEqual(delays, [5, 10, 20, 40, 80, 120, 120, 120, 120, 120, 120, 120])
         // The whole ladder, which is what has to outlast a Wi-Fi handover or a captive portal.
         XCTAssertGreaterThan(delays.reduce(0, +), 15 * 60)
     }
@@ -141,7 +141,7 @@ final class ReconnectPolicyTests: XCTestCase {
     func testAFailureWithNetworkStillCounts() {
         XCTAssertEqual(
             policy.decideAfterFailure(consecutiveFailures: 1, isNetworkAvailable: true),
-            .reconnect(after: 30)
+            .reconnect(after: 5)
         )
     }
 
