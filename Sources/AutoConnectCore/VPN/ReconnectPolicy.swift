@@ -20,15 +20,20 @@ public struct ReconnectPolicy {
     /// Six rather than three. With the doubling backoff below, three gave up ninety seconds after
     /// the first failure, which is less time than an ordinary Wi-Fi handover or a captive portal
     /// takes, so an outage that cleared itself a minute later had already used the whole budget.
-    /// Six reaches about a quarter of an hour, and every rung is now spent on an attempt that was
-    /// really made and really did fail.
-    public var maxConsecutiveFailures = 6
+    /// Thirteen, with the short ladder below, still reaches about a quarter of an hour, and every
+    /// rung is spent on an attempt that was really made and really did fail.
+    public var maxConsecutiveFailures = 13
 
     /// Wait this long after a failure before trying again, doubling each time.
-    public var baseBackoff: TimeInterval = 30
+    ///
+    /// Five seconds rather than thirty. With the kill switch up the machine has no internet while
+    /// it waits, so a thirty and then sixty second pause after a drop that had already cleared read
+    /// as the app sitting idle. One attempt every few seconds costs nothing worth saving.
+    public var baseBackoff: TimeInterval = 5
 
-    /// Never wait longer than this between attempts.
-    public var maxBackoff: TimeInterval = 600
+    /// Never wait longer than this between attempts. Two minutes, not ten: a gateway that is
+    /// refusing is still not hammered, and one that comes back is found within two minutes.
+    public var maxBackoff: TimeInterval = 120
 
     /// How long to let a returning network settle before attempting over it.
     ///
@@ -125,7 +130,7 @@ public struct ReconnectPolicy {
             )
         }
 
-        // 30s, 60s, 120s, ... capped.
+        // 5s, 10s, 20s, ... capped.
         let exponent = max(0, consecutiveFailures - 1)
         let delay = min(maxBackoff, baseBackoff * pow(2, Double(exponent)))
         return .reconnect(after: delay)

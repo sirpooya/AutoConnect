@@ -125,6 +125,9 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
             return vpn.isConnected || vpn.hasRunningTunnel || vpn.phase.isWorking
         }
 
+        // Starts the setup check now, so it has answered long before the panel is first opened.
+        _ = PrivilegedAccessModel.shared
+
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.imagePosition = .imageOnly
         item.button?.target = self
