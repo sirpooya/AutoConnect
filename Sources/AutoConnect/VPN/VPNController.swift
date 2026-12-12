@@ -861,6 +861,14 @@ final class VPNController: ObservableObject {
             phase = .reconnecting(tunnel, reason: reason)
             setStatsPolling(false)
 
+            // Except after a network change: the host route to the gateway went with the old
+            // address, so openconnect's retries go into its own tunnel and fail for 30s while
+            // the menu bar waits. A fresh session sets the routes up again on the new network.
+            if reason == OpenConnectRunner.networkChangedReason {
+                DiagnosticLog.write("network: changed under the tunnel, starting a fresh session")
+                triggerReconnect()
+            }
+
         case .failed(let message):
             stopClock()
             if autoReconnect, userHasConnected,

@@ -189,6 +189,19 @@ final class OpenConnectRunnerTests: XCTestCase {
         )
     }
 
+    /// Captured on a switch to another Wi-Fi network. Before this was parsed, the app said
+    /// "Connected" for the 48s until dead peer detection fired, with nothing getting through.
+    func testParsesLostLocalAddress() {
+        XCTAssertEqual(
+            Event.parse(
+                line: "807FE2FA01000000:error:80000031:system library:tls_retry_write_records:"
+                    + "Can't assign requested address:../openssl-3.6.5/ssl/record/methods/"
+                    + "tls_common.c:1961:tls_retry_write_records failure"
+            ),
+            .localAddressLost
+        )
+    }
+
     /// Both giving-up lines must be distinguished from the per-attempt failures above, or the app
     /// would keep waiting for a process that has already exited.
     func testParsesGivingUp() {
