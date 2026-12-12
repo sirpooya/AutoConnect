@@ -127,6 +127,10 @@ public final class OpenConnectRunner {
         }
     }
 
+    /// The reason a tunnel reports when the network changed under it. The controller answers it
+    /// with a fresh session at once, rather than waiting out openconnect's doomed retries.
+    public static let networkChangedReason = "The network changed."
+
     // MARK: - Output parsing
 
     /// Recognises the lines that matter in openconnect's output. Pure, so the whole state
@@ -146,6 +150,10 @@ public final class OpenConnectRunner {
         case peerDead
         /// One of openconnect's own reconnect attempts failed. Carries its reason.
         case reconnectAttemptFailed(String)
+        /// A write failed because this Mac's address under the tunnel is gone: the network
+        /// changed (another Wi-Fi, a new DHCP lease). openconnect's own reconnect cannot recover
+        /// from that, because the host route to the gateway left with the old address.
+        case localAddressLost
         /// openconnect exhausted its retry window and is giving up.
         case reconnectFailed
         /// Negotiated protocol version, bulk cipher, and the full suite string.
@@ -263,6 +271,12 @@ public final class OpenConnectRunner {
             if trimmed.hasPrefix("Failed to reconnect to host") {
                 let reason = trimmed.components(separatedBy: ": ").last ?? trimmed
                 return .reconnectAttemptFailed(reason)
+            }
+
+            // "...:tls_retry_write_records:Can't assign requested address:..." after a write
+            // error. Checked after the reconnect lines above, which carry the same words.
+            if trimmed.contains("Can't assign requested address") {
+                return .localAddressLost
             }
 
             // "Server certificate verify failed: signer not found" is informational, not fatal.
@@ -470,6 +484,13 @@ public final class OpenConnectRunner {
 
         case .reconnectAttemptFailed(let reason):
             state = .reconnecting(tunnel, reason: reason)
+
+        case .localAddressLost:
+            // Only a live tunnel can lose its footing; during openconnect's own retries the same
+            // words are just another failed attempt.
+            if case .connected = state {
+                state = .reconnecting(tunnel, reason: Self.networkChangedReason)
+            }
 
         case .reconnectFailed:
             state = .failed(

@@ -50,7 +50,7 @@ bundle a menu-bar app needs. **Anything worth testing belongs in `AutoConnectCor
 
 ```
 Sources/
-├── AutoConnectCore/                      # pure logic, no UI, 323 tests
+├── AutoConnectCore/                      # pure logic, no UI, 329 tests
 │   ├── Crypto/
 │   │   ├── Base32.swift              # RFC 4648 decode + encode
 │   │   └── TOTP.swift                # RFC 6238 / RFC 4226 truncation
@@ -361,6 +361,12 @@ Summary of the behavior contract:
   adapter handover is not a drop. Losing the uplink while connected moves the phase to reconnecting at once
   (which also raises the block); if openconnect's connection survives a short outage and it never
   speaks, the phase returns to connected five seconds after the network does.
+  **A Wi-Fi switch is not seen at the adapter**, because the adapter never goes down: the
+  address under the tunnel just changes. openconnect's "Can't assign requested address" on a
+  live tunnel (`OutputEvent.localAddressLost`) is the signal, and it goes straight to a fresh
+  session. openconnect's own retries cannot recover from it, because the host route to the
+  gateway left with the old address, and waiting them out showed "Connected" for 48s over a dead
+  tunnel.
 
 ## Features / Behavior (authenticator half)
 - Menu bar dropdown lists each account with issuer, label, live code, and a shrinking progress ring/bar for the period.

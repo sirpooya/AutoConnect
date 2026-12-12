@@ -13,6 +13,7 @@ section when a release is cut.
 ### Fixed
 - The menu bar panel no longer flashes the Allow prompt for a moment when the app is already set up.
 - Reconnecting after a drop no longer sits waiting: retries start after 5 seconds instead of 30, never wait more than two minutes, and start at once when the network comes back.
+- Switching to another Wi-Fi network while connected no longer leaves the menu bar saying Connected over a dead tunnel. The app now notices the change at once and starts a fresh session.
 
 ## [1.12.0] - 2026-12-04
 
