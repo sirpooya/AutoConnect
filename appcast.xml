@@ -21,7 +21,6 @@
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <description><![CDATA[
 <p>Reconnects recover on their own after sleep, a Wi-Fi switch or starting offline.</p>
-<p>&lt;!-- build: 21 --&gt;</p>
 <h3>Changed</h3>
 <ul>
 <li>Switching the VPN on while offline no longer fails: it waits for the network and connects as soon as it can, blocking the internet meanwhile if blocking is on.</li>

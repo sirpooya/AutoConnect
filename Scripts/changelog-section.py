@@ -18,13 +18,20 @@ CHANGELOG = "CHANGELOG.md"
 
 
 def section(text, version):
-    """The body under `## [<version>]`, up to the next `## ` heading."""
+    """The body under `## [<version>]`, up to the next `## ` heading.
+
+    HTML comments are dropped: the changelog helper keeps metadata in them (`<!-- build: 21 -->`),
+    and Sparkle's update window showed that line as text under the 1.13.0 summary.
+    """
     pattern = re.compile(
         r"^##\s*\[?" + re.escape(version) + r"\]?.*?$(.*?)(?=^##\s|\Z)",
         re.M | re.S,
     )
     found = pattern.search(text)
-    return found.group(1).strip() if found else ""
+    if not found:
+        return ""
+    body = re.sub(r"^[ \t]*<!--.*?-->[ \t]*\n?", "", found.group(1), flags=re.M | re.S)
+    return re.sub(r"\n{3,}", "\n\n", body).strip()
 
 
 def absolute_images(text, base):
