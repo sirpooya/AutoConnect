@@ -319,8 +319,7 @@ Summary of the behavior contract:
   shutdown, host-route deletes and the kill switch's pfctl commands. The rule never points into
   the app bundle, which the user can overwrite. `PrivilegedAccessModel` decides from disk and
   `sudo -n -l`, never a first-run flag (osx-flipoff's rule): an update with the same OpenConnect
-  asks nothing; one with a new OpenConnect asks once more, because the installed copy no longer
-  matches by SHA-256.
+  asks nothing; one with a new OpenConnect version asks once more.
   **Why not the SMAppService helper an earlier build used:** a privileged daemon needs the app
   signed by an Apple team, and release builds are ad-hoc signed on CI, so a released copy could
   never have connected. The helper's plist still ships only so the app can unregister it on Macs
@@ -465,6 +464,15 @@ has the Check Now button and the automatic-checks switch; `UpdateController` own
   storage addresses, not labels.** Changing any of them points the app at empty storage, and the
   accounts read as deleted. The rename from MacAuth changed all four at once, which is what
   `LegacyMigration` exists to absorb; anything similar needs the same treatment.
+- **Releases are signed with the Apple Development certificate**, imported in `release.yml` from
+  the `SIGNING_CERTIFICATE_P12` / `SIGNING_CERTIFICATE_PASSWORD` secrets (osx-flipoff's step). An
+  ad-hoc release pins its designated requirement to its own cdhash, so every update asked for the
+  login Keychain password to read the saved secrets. The release fails if the requirement still
+  names a cdhash. Without the secrets it falls back to ad-hoc with a warning. The cert expires
+  Jul 2027; renewing it asks once more.
+- **The password setup is asked again only for a new OpenConnect version** (`PrivilegedInstall.isCurrent`),
+  never for new bytes: the engine is rebuilt and re-signed every release, so a SHA-256 match asked
+  after every update.
 - **Prefer the real Apple Development identity over `SIGN_IDENTITY="-"`.** A Keychain item's ACL
   and a TCC grant both trust one exact code signature, and every ad-hoc rebuild produces a new
   one. The app then re-asks for the login Keychain password and for Documents access on every

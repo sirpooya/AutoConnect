@@ -10,6 +10,10 @@ section when a release is cut.
 
 ## [Unreleased]
 
+### Fixed
+- Updating no longer asks for the Mac password to set up the VPN again, unless the update ships a new OpenConnect version.
+- Releases are now signed with a stable certificate, so after this update macOS stops asking for the login Keychain password on every update.
+
 ## [1.13.0] - 2026-12-13
 
 > Reconnects recover on their own after sleep, a Wi-Fi switch or starting offline.

@@ -1,6 +1,5 @@
 import AppKit
 import AutoConnectCore
-import CryptoKit
 import Foundation
 import ServiceManagement
 
@@ -8,8 +7,8 @@ import ServiceManagement
 /// covers it. Set up with one macOS password prompt (`requestApproval`), never a Terminal command.
 ///
 /// Decided from what is on disk and what sudo answers, never from a "first run" flag (the rule
-/// osx-flipoff learned the hard way). An update that ships the same openconnect needs nothing;
-/// one that ships a new openconnect asks once more, because the installed copy no longer matches.
+/// osx-flipoff learned the hard way). An update that ships the same OpenConnect version needs
+/// nothing; one that ships a new version asks once more.
 @MainActor
 final class PrivilegedAccessModel: ObservableObject {
     static let shared = PrivilegedAccessModel()
@@ -81,9 +80,11 @@ final class PrivilegedAccessModel: ObservableObject {
 
     nonisolated static func check() -> Status {
         guard FileManager.default.fileExists(atPath: bundledEngine.path) else { return .unavailable }
-        guard FileManager.default.isExecutableFile(atPath: PrivilegedInstall.openconnectPath),
-              digest(of: URL(fileURLWithPath: PrivilegedInstall.openconnectPath)) == digest(of: bundledEngine)
-        else { return .needsApproval }
+        // By version, not by bytes: see `PrivilegedInstall.isCurrent`.
+        guard PrivilegedInstall.isCurrent(
+            installedVersion: OpenConnectVersion.read(at: PrivilegedInstall.openconnectPath),
+            bundledVersion: OpenConnectVersion.read(at: bundledEngine.path)
+        ) else { return .needsApproval }
 
         // `sudo -l` with a command answers whether the rule covers it, without running it.
         let covered = [
@@ -130,11 +131,6 @@ final class PrivilegedAccessModel: ObservableObject {
             return "macOS didn’t complete the setup: \(message)"
         }
         return nil
-    }
-
-    nonisolated private static func digest(of url: URL) -> String? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     /// An earlier build registered a background helper. It no longer exists, so its Login Items

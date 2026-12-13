@@ -106,4 +106,23 @@ final class SetupCommandsTests: XCTestCase {
     func testRemoveCommandNamesOnlyThisAppsFile() {
         XCTAssertEqual(SetupCommands.sudoersRemoveCommand, "sudo rm /etc/sudoers.d/autoconnect")
     }
+
+    // MARK: - Asking again after an update
+
+    /// The reported bug: every update asked for the password again, because the engine's bytes
+    /// change with each build even when OpenConnect does not.
+    func testTheSameOpenConnectNeedsNoNewApproval() {
+        XCTAssertTrue(PrivilegedInstall.isCurrent(installedVersion: "9.21", bundledVersion: "9.21"))
+    }
+
+    func testANewOpenConnectAsksAgain() {
+        XCTAssertFalse(PrivilegedInstall.isCurrent(installedVersion: "9.12", bundledVersion: "9.21"))
+    }
+
+    /// Nothing installed, or a binary that would not say what it is, is not current.
+    func testAnUnreadableVersionIsNotCurrent() {
+        XCTAssertFalse(PrivilegedInstall.isCurrent(installedVersion: nil, bundledVersion: "9.21"))
+        XCTAssertFalse(PrivilegedInstall.isCurrent(installedVersion: "9.21", bundledVersion: nil))
+        XCTAssertFalse(PrivilegedInstall.isCurrent(installedVersion: nil, bundledVersion: nil))
+    }
 }
