@@ -16,8 +16,10 @@ public enum KillSwitch {
 
     /// Whether the internet should be blocked right now.
     ///
-    /// `hadTunnel` is true once a tunnel came up this launch and stays true until the user
-    /// disconnects, so a first connect never blocks anything: there was no VPN to leak around.
+    /// `hadTunnel` is true once a tunnel came up this launch, or once the user asked to connect
+    /// and the gateway could not be reached, and stays true until the user disconnects. So a
+    /// first connect that is simply working through its steps never blocks anything, while one
+    /// switched on over a dead network blocks until the tunnel is up, as a drop would.
     /// Blocking covers the reconnect gap and a reconnect that gave up (`failed`), because giving up
     /// is not the user agreeing to go out unprotected. Dismissing the error or disconnecting is.
     public static func shouldBlock(enabled: Bool, hadTunnel: Bool, state: State) -> Bool {

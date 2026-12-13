@@ -14,26 +14,18 @@ public struct ReconnectPolicy {
     /// five minute lead is ample and keeps the renewal well clear of the cliff.
     public var lead: TimeInterval = 300
 
-    /// Give up after this many consecutive failed attempts, so a gateway that is refusing
-    /// outright is not hammered.
+    /// Give up after this many consecutive failures that the gateway really caused.
     ///
-    /// Six rather than three. With the doubling backoff below, three gave up ninety seconds after
-    /// the first failure, which is less time than an ordinary Wi-Fi handover or a captive portal
-    /// takes, so an outage that cleared itself a minute later had already used the whole budget.
-    /// Thirteen, with the short ladder below, still reaches about a quarter of an hour, and every
-    /// rung is spent on an attempt that was really made and really did fail.
-    public var maxConsecutiveFailures = 13
+    /// Only an attempt that reached the gateway and was turned away counts. An attempt that could
+    /// not reach it at all (no network, offline, a timeout) says nothing about whether the gateway
+    /// is willing, so it is retried for as long as it takes and never spends this budget. Without
+    /// that rule a drop that outlasted the budget stopped the retries before the network was back.
+    public var maxConsecutiveFailures = 5
 
-    /// Wait this long after a failure before trying again, doubling each time.
-    ///
-    /// Five seconds rather than thirty. With the kill switch up the machine has no internet while
-    /// it waits, so a thirty and then sixty second pause after a drop that had already cleared read
-    /// as the app sitting idle. One attempt every few seconds costs nothing worth saving.
-    public var baseBackoff: TimeInterval = 5
-
-    /// Never wait longer than this between attempts. Two minutes, not ten: a gateway that is
-    /// refusing is still not hammered, and one that comes back is found within two minutes.
-    public var maxBackoff: TimeInterval = 120
+    /// The pause between attempts. Fixed, never growing: checking a dead network every few
+    /// seconds costs nothing, and a ladder that climbed to two minutes left the machine blocked
+    /// behind a countdown long after the network had returned.
+    public var retryInterval: TimeInterval = 3
 
     /// How long to let a returning network settle before attempting over it.
     ///
@@ -41,6 +33,27 @@ public struct ReconnectPolicy {
     /// arrive separately. Attempting on the first of those reaches a path that is up but not yet
     /// usable; collapsing the burst into one attempt a few seconds later does not.
     public var networkSettleDelay: TimeInterval = 3
+
+    /// How long openconnect gets to finish its own reconnect once the network is back or the Mac
+    /// has woken, before a fresh session replaces it.
+    ///
+    /// A healthy reconnect is back in a second or two. One that started before a sleep can freeze
+    /// and never speak again, with its host route to the gateway pointing into its own dead
+    /// tunnel: that sat on "Reconnecting..." for four minutes over a working network until the
+    /// user flipped the switch by hand.
+    public var selfHealGrace: TimeInterval = 10
+
+    /// Whether to stop waiting on openconnect's own reconnect and start a fresh session.
+    ///
+    /// Asked `selfHealGrace` after the network came back or the Mac woke.
+    public func shouldTakeOverSelfHeal(
+        isNetworkAvailable: Bool,
+        isTunnelSelfHealing: Bool,
+        wasConnectedBefore: Bool,
+        isAttemptInFlight: Bool
+    ) -> Bool {
+        isNetworkAvailable && isTunnelSelfHealing && wasConnectedBefore && !isAttemptInFlight
+    }
 
     public enum Decision: Equatable {
         /// Do nothing for now.
@@ -99,11 +112,11 @@ public struct ReconnectPolicy {
 
     /// What to do after a failed attempt.
     ///
-    /// `isNetworkAvailable` is what keeps an outage from spending the whole budget. An attempt that
-    /// could not leave the machine says nothing about whether the gateway is willing, so with no
-    /// path this answers `.wait`: hold the count where it is, and let the network monitor start the
-    /// next attempt once there is something to attempt over. Counting those is how a half-minute
-    /// drop in the network exhausted every retry before the network was even back.
+    /// With no path at all this answers `.wait`: the network monitor starts the next attempt the
+    /// moment there is something to attempt over. A gateway that could not be reached
+    /// (`isUnreachable`) is tried again after `retryInterval`, indefinitely, and the caller does
+    /// not count it. Only the rest count towards giving up.
+    ///
     /// `lastFailure` is what the attempt that spent the final rung actually said. It leads the
     /// give-up message, because the count is not something anyone can act on and the cause is:
     /// a message that said only how many times it had failed is how a missing sudo rule spent
@@ -111,9 +124,11 @@ public struct ReconnectPolicy {
     public func decideAfterFailure(
         consecutiveFailures: Int,
         isNetworkAvailable: Bool = true,
+        isUnreachable: Bool = false,
         lastFailure: String? = nil
     ) -> Decision {
         guard isNetworkAvailable else { return .wait }
+        if isUnreachable { return .reconnect(after: retryInterval) }
 
         guard consecutiveFailures < maxConsecutiveFailures else {
             let cause = lastFailure?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -130,10 +145,7 @@ public struct ReconnectPolicy {
             )
         }
 
-        // 5s, 10s, 20s, ... capped.
-        let exponent = max(0, consecutiveFailures - 1)
-        let delay = min(maxBackoff, baseBackoff * pow(2, Double(exponent)))
-        return .reconnect(after: delay)
+        return .reconnect(after: retryInterval)
     }
 
     /// Whether a network change should trigger a reconnect.

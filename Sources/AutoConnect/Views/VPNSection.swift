@@ -50,13 +50,10 @@ struct VPNSection: View {
                 errorRow(message)
             }
 
-            // Between automatic attempts. The reason and the attempt count share the row the
-            // reconnecting state already uses, so the block gains no third line.
-            if case .retrying(let status) = shown {
-                detailRow(
-                    icon: "arrow.triangle.2.circlepath",
-                    text: status.detailText
-                )
+            // Between automatic attempts: why the last one ended, on the row the reconnecting
+            // state already uses, so the block gains no third line.
+            if case .retrying(let status) = shown, let detail = status.detailText {
+                detailRow(icon: "arrow.triangle.2.circlepath", text: detail)
             }
 
             // While openconnect retries by itself, say so and say why. The address shown above is
@@ -178,15 +175,7 @@ struct VPNSection: View {
     }
 
     /// What the status line says.
-    ///
-    /// Every phase but one is a fixed string, and that one counts down. `vpn.now` ticks once a
-    /// second while a retry waits, so reading it here is what redraws the seconds; the phase
-    /// itself stays constant through the wait, which is what keeps `StatusPacer` from being
-    /// handed a new value every second and pacing a countdown.
-    private var statusText: String {
-        guard case .retrying(let status) = shown else { return shown.label }
-        return status.statusText(remaining: vpn.retryDeadline?.timeIntervalSince(vpn.now))
-    }
+    private var statusText: String { shown.label }
 
     /// A secondary line under the status: the reason a tunnel dropped, or the plan for it.
     private func detailRow(icon: String, text: String) -> some View {

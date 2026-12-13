@@ -43,14 +43,21 @@ final class ReconnectPolicyTests: XCTestCase {
         )
     }
 
-    // MARK: - Backoff
+    // MARK: - Retrying
 
-    func testBackoffDoubles() {
-        XCTAssertEqual(policy.decideAfterFailure(consecutiveFailures: 1), .reconnect(after: 5))
-        XCTAssertEqual(policy.decideAfterFailure(consecutiveFailures: 2), .reconnect(after: 10))
+    /// A fixed, short pause. The doubling ladder climbed to two minutes and showed it as a
+    /// countdown, which left the machine blocked long after the network was back.
+    func testRetriesAtAFixedShortInterval() {
+        for failures in 1..<policy.maxConsecutiveFailures {
+            XCTAssertEqual(
+                policy.decideAfterFailure(consecutiveFailures: failures),
+                .reconnect(after: policy.retryInterval)
+            )
+        }
+        XCTAssertLessThanOrEqual(policy.retryInterval, 5)
     }
 
-    /// The point of a cap: a gateway that is down must not be retried forever.
+    /// The point of a cap: a gateway that keeps refusing must not be retried forever.
     func testGivesUpAfterRepeatedFailures() {
         let decision = policy.decideAfterFailure(
             consecutiveFailures: policy.maxConsecutiveFailures
@@ -59,6 +66,19 @@ final class ReconnectPolicyTests: XCTestCase {
             return XCTFail("expected giveUp")
         }
         XCTAssertTrue(reason.contains("Connect manually"), reason)
+    }
+
+    /// The reported bug: "Attempt 2 of 13 · The Internet connection appears to be offline."
+    /// A gateway that could not be reached is retried however long the outage lasts, even past
+    /// the count that would give up on a refusal.
+    func testAnUnreachableGatewayIsNeverGivenUpOn() {
+        XCTAssertEqual(
+            policy.decideAfterFailure(
+                consecutiveFailures: policy.maxConsecutiveFailures + 50,
+                isUnreachable: true
+            ),
+            .reconnect(after: policy.retryInterval)
+        )
     }
 
     /// The cause leads the give-up message. Reported from a user whose connects failed six times
@@ -102,33 +122,12 @@ final class ReconnectPolicyTests: XCTestCase {
         }
     }
 
-    /// The budget was three attempts, which the doubling backoff spent in ninety seconds: shorter
-    /// than the outage that prompted this. Every rung up to the last must still be a retry.
-    func testTheLadderIsWideEnoughToOutlastABriefOutage() {
-        let delays: [TimeInterval] = (1..<policy.maxConsecutiveFailures).map { failures in
-            guard case .reconnect(let delay) =
-                policy.decideAfterFailure(consecutiveFailures: failures)
-            else {
-                XCTFail("attempt \(failures) should still retry")
-                return 0
-            }
-            return delay
-        }
-
-        XCTAssertEqual(delays, [5, 10, 20, 40, 80, 120, 120, 120, 120, 120, 120, 120])
-        // The whole ladder, which is what has to outlast a Wi-Fi handover or a captive portal.
-        XCTAssertGreaterThan(delays.reduce(0, +), 15 * 60)
-    }
-
-    /// An attempt with no path to make it over says nothing about the gateway, so it must not spend
-    /// a rung. This is the reported bug: a half-minute drop used the entire budget while the
-    /// network was still down, and automatic retries had stopped by the time it came back.
-    func testAFailureWithNoNetworkHoldsTheLadderWhereItIs() {
+    /// With no path at all nothing is scheduled: the network monitor starts the next attempt.
+    func testAFailureWithNoNetworkWaitsForTheNetwork() {
         XCTAssertEqual(
             policy.decideAfterFailure(consecutiveFailures: 1, isNetworkAvailable: false),
             .wait
         )
-        // Even on the rung that would otherwise give up.
         XCTAssertEqual(
             policy.decideAfterFailure(
                 consecutiveFailures: policy.maxConsecutiveFailures,
@@ -138,19 +137,25 @@ final class ReconnectPolicyTests: XCTestCase {
         )
     }
 
-    func testAFailureWithNetworkStillCounts() {
-        XCTAssertEqual(
-            policy.decideAfterFailure(consecutiveFailures: 1, isNetworkAvailable: true),
-            .reconnect(after: 5)
-        )
+    // MARK: - What counts as unreachable
+
+    func testOfflineAndTimeoutsAreUnreachable() {
+        for code in [URLError.Code.notConnectedToInternet, .timedOut, .cannotFindHost,
+                     .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed] {
+            XCTAssertTrue(GatewayClient.ClientError.transport(URLError(code)).isUnreachable, "\(code)")
+        }
     }
 
-    func testBackoffIsCapped() {
-        var eager = ReconnectPolicy()
-        eager.maxConsecutiveFailures = 20
-        eager.maxBackoff = 600
-
-        XCTAssertEqual(eager.decideAfterFailure(consecutiveFailures: 15), .reconnect(after: 600))
+    /// A gateway that answered is not unreachable, whatever it said.
+    func testAnAnswerIsNotUnreachable() {
+        XCTAssertFalse(GatewayClient.ClientError.httpStatus(503).isUnreachable)
+        XCTAssertFalse(GatewayClient.ClientError.wrongResponseKind("x").isUnreachable)
+        XCTAssertFalse(
+            GatewayClient.ClientError.transport(URLError(.serverCertificateUntrusted)).isUnreachable
+        )
+        XCTAssertFalse(
+            GatewayClient.ClientError.certificateRejected(expected: "a", actual: nil).isUnreachable
+        )
     }
 
     // MARK: - Health of a tunnel that claims to be connected
@@ -218,6 +223,40 @@ final class ReconnectPolicyTests: XCTestCase {
     }
 
     // MARK: - Network changes
+
+    /// The case from the logs: openconnect still "reconnecting" over a working network after a
+    /// sleep, saying nothing, until the switch was flipped by hand.
+    func testTakesOverAStalledSelfHealOnceTheNetworkIsBack() {
+        XCTAssertEqual(policy.selfHealGrace, 10)
+        XCTAssertTrue(
+            policy.shouldTakeOverSelfHeal(
+                isNetworkAvailable: true,
+                isTunnelSelfHealing: true,
+                wasConnectedBefore: true,
+                isAttemptInFlight: false
+            )
+        )
+    }
+
+    func testLeavesSelfHealAloneWhenItIsOverOrCannotWork() {
+        let cases: [(network: Bool, healing: Bool, connectedBefore: Bool, inFlight: Bool)] = [
+            (false, true, true, false), // no network: a fresh session would fail too
+            (true, false, true, false), // openconnect already recovered
+            (true, true, false, false), // the user never connected
+            (true, true, true, true),   // an attempt of ours is already running
+        ]
+        for c in cases {
+            XCTAssertFalse(
+                policy.shouldTakeOverSelfHeal(
+                    isNetworkAvailable: c.network,
+                    isTunnelSelfHealing: c.healing,
+                    wasConnectedBefore: c.connectedBefore,
+                    isAttemptInFlight: c.inFlight
+                ),
+                "\(c)"
+            )
+        }
+    }
 
     /// The important negative case: never tear down a healthy tunnel because Wi-Fi blinked.
     func testDoesNotReconnectWhileTunnelIsUp() {

@@ -99,15 +99,8 @@ final class VPNStatusParams {
     /// Stage-only. Text shown in the failed state. Defaults to a real message the code can emit.
     var errorText: String = "The gateway rejected the session token. Try logging in again."
 
-    /// Stage-only. Which rung of the retry ladder the mock is on.
-    var retryAttempt: Double = 2
-
-    /// Stage-only. Seconds until the queued attempt. The real ladder runs 30s to 600s, and 600
-    /// is the widest the countdown ever gets, which is the thing worth checking against the row.
-    var retrySecondsRemaining: Double = 24
-
-    /// Stage-only. No path to attempt over, so there is no countdown to show. The state the bug
-    /// report was actually in, and the one that used to read as "Failed".
+    /// Stage-only. No path to attempt over. The state the bug report was actually in, and the
+    /// one that used to read as "Failed".
     var retryWaitingForNetwork: Bool = false
 
     /// Stage-only. How many authenticator rows sit below the VPN row.
@@ -173,8 +166,6 @@ final class VPNStatusParams {
         hoursRemaining = snapshot.hoursRemaining
         usingDTLS = snapshot.usingDTLS
         errorText = snapshot.errorText
-        retryAttempt = snapshot.retryAttempt
-        retrySecondsRemaining = snapshot.retrySecondsRemaining
         retryWaitingForNetwork = snapshot.retryWaitingForNetwork
         accountCount = snapshot.accountCount
         uptimeHours = snapshot.uptimeHours
@@ -191,7 +182,7 @@ final class VPNStatusParams {
             countdownSize, countdownMarginRight,
             Double(connectionIndex), Double(phaseIndex),
             hoursRemaining, usingDTLS ? 1 : 0, accountCount,
-            retryAttempt, retrySecondsRemaining, retryWaitingForNetwork ? 1 : 0,
+            retryWaitingForNetwork ? 1 : 0,
             uptimeHours, rateExponent, transferredExponent,
             Double(assignedIP.hashValue & 0xffff), Double(errorText.hashValue & 0xffff),
         ]
@@ -328,8 +319,6 @@ struct VPNStatusSnapshot: Codable {
     var hoursRemaining: Double
     var usingDTLS: Bool
     var errorText: String
-    var retryAttempt: Double
-    var retrySecondsRemaining: Double
     var retryWaitingForNetwork: Bool
     var accountCount: Double
     var uptimeHours: Double
@@ -359,8 +348,6 @@ struct VPNStatusSnapshot: Codable {
         hoursRemaining = params.hoursRemaining
         usingDTLS = params.usingDTLS
         errorText = params.errorText
-        retryAttempt = params.retryAttempt
-        retrySecondsRemaining = params.retrySecondsRemaining
         retryWaitingForNetwork = params.retryWaitingForNetwork
         accountCount = params.accountCount
         uptimeHours = params.uptimeHours
@@ -402,8 +389,6 @@ struct VPNStatusSnapshot: Codable {
             .errorText,
             "The gateway rejected the session token. Try logging in again."
         )
-        retryAttempt = value(.retryAttempt, 2)
-        retrySecondsRemaining = value(.retrySecondsRemaining, 24)
         retryWaitingForNetwork = value(.retryWaitingForNetwork, false)
         accountCount = value(.accountCount, 2)
         uptimeHours = value(.uptimeHours, 2.2)
@@ -510,20 +495,16 @@ struct VPNStatusStage: View {
             return .preview(phase: .failed(params.errorText), referenceDate: reference)
 
         case .retrying:
-            // The state that had no home before: the tunnel is gone and the ladder has queued
-            // another attempt. The countdown is live, so this is also where its widest string
-            // (10:00, the top of the backoff) can be checked against the row.
+            // The state that had no home before: the tunnel is gone and another attempt is
+            // queued, or waits on the network.
             return .preview(
                 phase: .retrying(
                     RetryStatus(
-                        attempt: Int(params.retryAttempt),
-                        maxAttempts: ReconnectPolicy().maxConsecutiveFailures,
                         isWaitingForNetwork: params.retryWaitingForNetwork,
                         reason: params.errorText
                     )
                 ),
-                referenceDate: reference,
-                retryDeadline: reference.addingTimeInterval(params.retrySecondsRemaining)
+                referenceDate: reference
             )
 
         case .reconnecting:
@@ -823,18 +804,7 @@ struct VPNStatusPlaygroundView: View {
                         }
 
                         if params.phaseIndex == PreviewPhase.retrying.rawValue {
-                            slider("Attempt", $params.retryAttempt, 2...6)
                             toggle("Offline", $params.retryWaitingForNetwork)
-                            // Only while there is a countdown to set. Offline queues nothing, so
-                            // a seconds knob under it would be tuning a number nothing reads.
-                            if !params.retryWaitingForNetwork {
-                                slider(
-                                    "Next attempt",
-                                    $params.retrySecondsRemaining,
-                                    0...600,
-                                    "s"
-                                )
-                            }
                             textField("Reason", $params.errorText)
                         }
                     }
