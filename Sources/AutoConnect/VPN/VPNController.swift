@@ -51,9 +51,7 @@ final class VPNController: ObservableObject {
             case .startingTunnel: return "Starting tunnel..."
             case .connected: return "Connected"
             case .reconnecting: return "Reconnecting..."
-            // A placeholder. The real line counts down, so it needs `now` and is built by the
-            // view from `retryStatus` and `retryDeadline`.
-            case .retrying(let status): return status.statusText(remaining: nil)
+            case .retrying(let status): return status.statusText
             case .failed: return "Failed"
             }
         }
@@ -70,7 +68,7 @@ final class VPNController: ObservableObject {
             case .failed(let message):
                 return "Failed: \(message)"
             case .retrying(let status):
-                return "\(status.statusText(remaining: nil)) (\(status.detailText))"
+                return "\(status.statusText) (\(status.detailText ?? "no reason given"))"
             case .reconnecting(_, let reason):
                 return "Reconnecting: \(reason ?? "no reason given")"
             default:
@@ -113,8 +111,7 @@ final class VPNController: ObservableObject {
     /// Every configured connection, so the panel and Settings can list and switch between them.
     @Published var profiles: [VPNProfile] = []
 
-    /// Ticks while connected so the expiry countdown stays live, and once a second while a retry
-    /// is counting down.
+    /// Ticks while connected so the expiry countdown stays live.
     @Published private(set) var now = Date()
 
     /// Recent throughput samples, oldest first, for the sparkline. Bounded so it cannot grow
@@ -193,16 +190,9 @@ final class VPNController: ObservableObject {
     private var adoptedPID: Int32?
     private var consecutiveFailures = 0
 
-    /// When the queued attempt fires, for the countdown in the panel. Nil while nothing is
-    /// queued, which with `Phase.retrying` on screen means the app is waiting for a network.
-    ///
-    /// Deliberately not inside the phase. The phase is paced by `StatusPacer` and compared for
-    /// equality on every change; a value that moves every second would either thrash the pacer or
-    /// have to defeat it. The deadline is a fixed date instead, and the panel's existing one
-    /// second ticker redraws the text from it.
-    @Published private(set) var retryDeadline: Date?
-    /// True once the user has connected at least once this launch, so a network change can restore
-    /// a tunnel they asked for without ever starting one they did not.
+    /// True once the user has connected at least once this launch, or asked to connect and the
+    /// gateway could not be reached, so a network change can restore a tunnel they asked for
+    /// without ever starting one they did not.
     private var userHasConnected = false
 
     /// What the path monitor last saw. Optimistic until it reports, because the first update takes
@@ -401,14 +391,12 @@ final class VPNController: ObservableObject {
     static func preview(
         phase: Phase,
         profile: VPNProfile = .example,
-        referenceDate: Date = Date(),
-        retryDeadline: Date? = nil
+        referenceDate: Date = Date()
     ) -> VPNController {
         // Pass the profile explicitly so a preview never picks up saved settings.
         let controller = VPNController(profile: profile, isPreview: true)
         controller.phase = phase
         controller.now = referenceDate
-        controller.retryDeadline = retryDeadline
         return controller
     }
 
@@ -551,13 +539,23 @@ final class VPNController: ObservableObject {
     /// them scheduled anything at all. An attempt that died reaching the gateway simply stopped,
     /// which is the other half of "it should have kept trying": the ladder existed but only a
     /// tunnel that had already been built could get onto it.
-    private func reportFailure(_ message: String, generation: Int) {
+    private func reportFailure(_ message: String, unreachable: Bool = false, generation: Int) {
         guard generation == connectGeneration else { return }
+
+        // Asking to connect while the gateway cannot be reached is asking for the tunnel once the
+        // network is back, not for an error. From here the attempt is on the retry loop, and the
+        // block covers the wait like any other gap. A failure the gateway caused still lands on
+        // the screen, which is why this is not set at the top of every connect.
+        if unreachable || !isNetworkAvailable, autoReconnect, !userHasConnected {
+            DiagnosticLog.write("connect: gateway unreachable, waiting for it")
+            userHasConnected = true
+        }
 
         // The phase is set once, by whichever of these two owns the outcome. Passing through
         // `.failed` on the way to a queued retry was not free: the notifier reads every phase, so
         // a transient drop announced "VPN failed" and then, three seconds later, "reconnecting".
-        if autoReconnect, userHasConnected, scheduleRetryAfterFailure(reason: message) { return }
+        if autoReconnect, userHasConnected,
+           scheduleRetryAfterFailure(reason: message, unreachable: unreachable) { return }
         phase = .failed(message)
     }
 
@@ -673,7 +671,9 @@ final class VPNController: ObservableObject {
                     generation: generation
                 )
             } else {
-                reportFailure(error.description, generation: generation)
+                reportFailure(
+                    error.description, unreachable: error.isUnreachable, generation: generation
+                )
             }
         } catch {
             // The type as well as the text: an unclassified error is the one case where the
@@ -910,18 +910,19 @@ final class VPNController: ObservableObject {
     /// Returns whether the phase now describes what is going to happen, so the caller does not
     /// overwrite it with a settled `.failed` that is not true.
     @discardableResult
-    private func scheduleRetryAfterFailure(reason: String? = nil) -> Bool {
+    private func scheduleRetryAfterFailure(reason: String? = nil, unreachable: Bool = false) -> Bool {
         guard !isPreview else { return false }
 
         // A retry is already queued and `phase` is already the `.retrying` that describes it.
-        // Saying so is what stops a second failure arriving behind the first from replacing a
-        // live countdown with "Failed".
+        // Saying so is what stops a second failure arriving behind the first from replacing it
+        // with "Failed".
         guard !isRetryScheduled else { return true }
 
         // Asked before the count moves, so a decision to hold can leave the count alone.
         let decision = policy.decideAfterFailure(
             consecutiveFailures: consecutiveFailures + 1,
             isNetworkAvailable: isNetworkAvailable,
+            isUnreachable: unreachable,
             lastFailure: reason
         )
 
@@ -929,12 +930,13 @@ final class VPNController: ObservableObject {
         // monitor is what starts the next attempt. It is still shown, because an app quietly
         // waiting on a network looks exactly like an app that has given up.
         if case .wait = decision {
-            showRetrying(reason: reason, waitingForNetwork: true, deadline: nil)
+            showRetrying(reason: reason, waitingForNetwork: true)
             return true
         }
 
         cancelRenewal()
-        consecutiveFailures += 1
+        // An attempt that never reached the gateway is not held against it.
+        if !unreachable { consecutiveFailures += 1 }
 
         switch decision {
         case .giveUp(let giveUpReason):
@@ -951,16 +953,8 @@ final class VPNController: ObservableObject {
     }
 
     /// Puts the panel on the waiting state without changing what is queued.
-    private func showRetrying(reason: String?, waitingForNetwork: Bool, deadline: Date?) {
-        retryDeadline = deadline
-        phase = .retrying(
-            RetryStatus(
-                attempt: consecutiveFailures + 1,
-                maxAttempts: policy.maxConsecutiveFailures,
-                isWaitingForNetwork: waitingForNetwork,
-                reason: reason
-            )
-        )
+    private func showRetrying(reason: String?, waitingForNetwork: Bool) {
+        phase = .retrying(RetryStatus(isWaitingForNetwork: waitingForNetwork, reason: reason))
     }
 
     /// Starts an attempt because the situation changed, not because one failed: the network came
@@ -973,31 +967,19 @@ final class VPNController: ObservableObject {
         guard !isPreview, autoReconnect, userHasConnected, !isRetryScheduled else { return }
 
         cancelRenewal()
-        scheduleRetry(after: policy.networkSettleDelay)
+        var reason: String?
+        if case .retrying(let status) = phase { reason = status.reason }
+        scheduleRetry(after: policy.networkSettleDelay, reason: reason)
     }
 
     /// Queues exactly one attempt, and marks it queued so nothing replaces it.
     private func scheduleRetry(after delay: TimeInterval, reason: String? = nil) {
         isRetryScheduled = true
-        showRetrying(
-            reason: reason,
-            waitingForNetwork: false,
-            deadline: Date().addingTimeInterval(delay)
-        )
+        showRetrying(reason: reason, waitingForNetwork: false)
         renewalTask = Task { [weak self] in
-            // A second at a time rather than one sleep, moving `now` as it goes, because `now` is
-            // what the panel's "Retrying in" counts down from. Nothing else moves it here: the
-            // heartbeat is fifteen seconds and stops with the tunnel, so the countdown froze at
-            // whatever it read when the tunnel dropped and sat there through the whole retry.
-            let deadline = ContinuousClock.now + .seconds(delay)
-            while ContinuousClock.now < deadline {
-                try? await Task.sleep(for: min(.seconds(1), deadline - .now))
-                guard let self, !Task.isCancelled else { return }
-                self.now = Date()
-            }
+            try? await Task.sleep(for: .seconds(delay))
             guard let self, !Task.isCancelled else { return }
             self.isRetryScheduled = false
-            self.retryDeadline = nil
             self.renew(reason: Self.droppedReason)
         }
     }
@@ -1172,7 +1154,6 @@ final class VPNController: ObservableObject {
         renewalTask?.cancel()
         renewalTask = nil
         isRetryScheduled = false
-        retryDeadline = nil
     }
 
     /// Watches for sleep and wake.
@@ -1223,6 +1204,37 @@ final class VPNController: ObservableObject {
             // The device survived, so let openconnect's own detection run; it will report a dead
             // peer if nothing is getting through, which lands us in .reconnecting.
             statsReader.reset()
+            watchSelfHeal(after: "wake")
+        }
+    }
+
+    private var selfHealWatch: Task<Void, Never>?
+
+    /// Gives openconnect's own reconnect `selfHealGrace` to finish, then replaces it.
+    ///
+    /// A reconnect that began before a sleep can freeze and never speak again, and nothing else
+    /// ever looks: the wake check sees the device still up, and the network coming back only acts
+    /// on a tunnel it thinks is down. Started when the network returns and after a wake.
+    private func watchSelfHeal(after trigger: String) {
+        guard !isPreview else { return }
+        selfHealWatch?.cancel()
+        let generation = runnerGeneration
+        selfHealWatch = Task { @MainActor [weak self] in
+            guard let grace = self?.policy.selfHealGrace else { return }
+            try? await Task.sleep(for: .seconds(grace))
+            guard let self, !Task.isCancelled, self.runnerGeneration == generation,
+                  self.autoReconnect,
+                  self.policy.shouldTakeOverSelfHeal(
+                      isNetworkAvailable: self.isNetworkAvailable,
+                      isTunnelSelfHealing: self.isTunnelSelfHealing,
+                      wasConnectedBefore: self.userHasConnected,
+                      isAttemptInFlight: self.isAttemptInFlight
+                  )
+            else { return }
+            DiagnosticLog.write(
+                "network: still reconnecting \(Int(grace))s after \(trigger), starting a fresh session"
+            )
+            self.triggerReconnect()
         }
     }
 
@@ -1278,7 +1290,6 @@ final class VPNController: ObservableObject {
     }
 
     private func applyNetwork(available: Bool) {
-        let cameBack = available && !isNetworkAvailable
         if available != isNetworkAvailable {
             DiagnosticLog.write("network: \(available ? "back" : "lost")")
             networkChanged(available: available)
@@ -1295,24 +1306,6 @@ final class VPNController: ObservableObject {
             isTunnelSelfHealing: isTunnelSelfHealing
         )
         if shouldReconnect, autoReconnect { triggerReconnect() }
-        if cameBack { hurryQueuedRetry() }
-    }
-
-    /// A network that comes back while a retry is counting down cuts the wait short.
-    ///
-    /// The backoff exists for a gateway that refuses, not for one that was unreachable, and the
-    /// attempt it delays is the one most likely to succeed now. Only a real return counts, never
-    /// any path update: a failed attempt's own teardown moves routes too, and answering that would
-    /// spend the ladder in seconds.
-    private func hurryQueuedRetry() {
-        guard !isPreview, isRetryScheduled, let deadline = retryDeadline,
-              deadline.timeIntervalSinceNow > policy.networkSettleDelay
-        else { return }
-        var reason: String?
-        if case .retrying(let status) = phase { reason = status.reason }
-        DiagnosticLog.write("network: back, retrying now instead of waiting out the backoff")
-        cancelRenewal()
-        scheduleRetry(after: policy.networkSettleDelay, reason: reason)
     }
 
     // MARK: - Disconnect
@@ -1370,6 +1363,10 @@ final class VPNController: ObservableObject {
             phase = .reconnecting(tunnel, reason: Self.networkDroppedReason)
             return
         }
+
+        // Back again while openconnect is still reconnecting, for whatever reason: give it the
+        // grace, then replace it if it has not recovered.
+        if available, case .reconnecting = phase { watchSelfHeal(after: "the network came back") }
 
         // Back again, and openconnect never noticed: a short outage can leave its connection
         // intact, in which case it prints nothing and the phase would stay "reconnecting" over

@@ -340,8 +340,10 @@ Summary of the behavior contract:
 - **The kill switch blocks the reconnect gap, nothing else.** With Block internet while
   reconnecting on (it needs Reconnect automatically), a pf ruleset in the anchor
   `com.apple/autoconnect` drops all outbound traffic from the moment a tunnel that existed is lost
-  until it is back, the user disconnects, or a give-up error is dismissed. A first connect never
-  blocks. Let through: DNS, DHCP, the local network, the gateway, and every host the last sign-ins
+  until it is back, the user disconnects, or a give-up error is dismissed. A first connect that
+  is working through its steps never blocks; one switched on while the gateway is unreachable does,
+  because the user asked for the tunnel and it is now waiting on the network like a drop would
+  (`reportFailure` sets `userHasConnected` for that case only). Let through: DNS, DHCP, the local network, the gateway, and every host the last sign-ins
   loaded from (`SAMLLoginController.visitedHosts`, remembered per connection), because the
   reconnect must sign in again. pf filters by address, not by app; per-app needs a Network
   Extension and an Apple entitlement. The block is lifted on quit and on the next launch after a
@@ -353,6 +355,12 @@ Summary of the behavior contract:
   network and put the block up a minute late. There is deliberately no lock beside the
   connection name: a lock reads as "this connection is secure", not "the block is armed". The
   "Internet blocked until the VPN is back." line under the status is the one signal.
+- **Retries have no timer to show.** Every attempt is `ReconnectPolicy.retryInterval` (3s) after
+  the last, with no backoff, no countdown and no attempt count in the panel: the user ruled that
+  checking a dead network constantly costs nothing worth saving, and a ladder climbing to two
+  minutes left them blocked behind "Retrying in 1:47" after the network was back. A gateway that
+  could not be reached (`GatewayClient.ClientError.isUnreachable`) never counts towards giving
+  up; only an answer that refused does, five times running.
 - **A drop is seen at the adapter, not through the tunnel.** One `NWPathMonitor` per adapter type
   (Wi-Fi, wired, cellular), each with `requiredInterfaceType`, so the default route does not
   matter. A monitor on the default path counted utun and read "satisfied" for most of a minute
@@ -367,6 +375,11 @@ Summary of the behavior contract:
   session. openconnect's own retries cannot recover from it, because the host route to the
   gateway left with the old address, and waiting them out showed "Connected" for 48s over a dead
   tunnel.
+  **openconnect's own reconnect gets 10 seconds after the network returns or the Mac wakes**
+  (`ReconnectPolicy.selfHealGrace`, `VPNController.watchSelfHeal`), then a fresh session replaces
+  it. A reconnect begun before a sleep froze and never spoke again, with its gateway route pointing
+  into its own dead tunnel, and sat on "Reconnecting..." over a working network until the switch
+  was flipped by hand.
 
 ## Features / Behavior (authenticator half)
 - Menu bar dropdown lists each account with issuer, label, live code, and a shrinking progress ring/bar for the period.

@@ -17,6 +17,22 @@ public final class GatewayClient: NSObject {
         case certificateRejected(expected: String, actual: String?)
         case wrongResponseKind(String)
 
+        /// True when the request never reached the gateway: no internet, no route, a name that did
+        /// not resolve, a timeout. Such a failure says nothing about whether the gateway would accept
+        /// the attempt, so it is retried until the network answers rather than counted towards giving
+        /// up. A gateway that answered and refused is not this.
+        public var isUnreachable: Bool {
+            guard case .transport(let underlying) = self else { return false }
+            guard let code = (underlying as? URLError)?.code else { return false }
+            return Self.unreachableCodes.contains(code)
+        }
+
+        static let unreachableCodes: Set<URLError.Code> = [
+            .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotFindHost,
+            .cannotConnectToHost, .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed,
+            .callIsActive,
+        ]
+
         public var description: String {
             switch self {
             case .badProfile:
