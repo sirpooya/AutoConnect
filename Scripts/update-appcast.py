@@ -114,10 +114,7 @@ ITEM = """        <item>
             <sparkle:version>{build_version}</sparkle:version>
             <sparkle:shortVersionString>{short_version}</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>{min_system}</sparkle:minimumSystemVersion>
-            <description><![CDATA[
-{notes}
-            ]]></description>
-            <enclosure
+{notes_block}            <enclosure
                 url="{url}"
                 length="{length}"
                 type="application/octet-stream"
@@ -137,6 +134,16 @@ def main() -> int:
     parser.add_argument("--signature", required=True)
     parser.add_argument("--repo", required=True, help="owner/name")
     parser.add_argument("--notes", default="")
+    parser.add_argument(
+        "--notes-link",
+        default="",
+        help="hosted release notes page (app.html); replaces the inline notes when given",
+    )
+    parser.add_argument(
+        "--full-notes-link",
+        default="",
+        help="the full version history page, for Sparkle's Version History button",
+    )
     args = parser.parse_args()
 
     feed_url = f"https://raw.githubusercontent.com/{args.repo}/main/appcast.xml"
@@ -168,12 +175,26 @@ def main() -> int:
     if removed:
         print(f"Replaced the existing entry for build {args.build_version}")
 
+    if args.notes_link:
+        # The detailed notes are a hosted page in the release skill's template; Sparkle loads
+        # it in the update window. No <description> beside it, so there is one source of notes.
+        notes_block = (
+            f"            <sparkle:releaseNotesLink>{escape(args.notes_link)}</sparkle:releaseNotesLink>\n"
+        )
+        if args.full_notes_link:
+            notes_block += (
+                "            <sparkle:fullReleaseNotesLink>"
+                f"{escape(args.full_notes_link)}</sparkle:fullReleaseNotesLink>\n"
+            )
+    else:
+        notes_block = f"            <description><![CDATA[\n{notes}\n            ]]></description>\n"
+
     item = ITEM.format(
         short_version=escape(args.short_version),
         pub_date=datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000"),
         build_version=escape(args.build_version),
         min_system=escape(args.min_system),
-        notes=notes,
+        notes_block=notes_block,
         url=escape(url),
         length=escape(args.length),
         signature=escape(args.signature),

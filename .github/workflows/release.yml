@@ -467,6 +467,16 @@ jobs:
           git fetch origin main
           git checkout -B main origin/main
 
+          # With notesStyle "detailed" in .release.json, Sparkle shows the hosted page the release
+          # skill built into docs/updates (GitHub Pages), not the changelog markdown.
+          notes_link=""
+          full_notes_link=""
+          read -r style notes_url < <(python3 -c 'import json; c=json.load(open(".release.json")); print(c.get("notesStyle","plain"), c.get("notesURL",""))')
+          if [[ "${style}" == "detailed" && -n "${notes_url}" ]]; then
+            notes_link="${notes_url%/}/app.html"
+            full_notes_link="${notes_url%/}/"
+          fi
+
           python3 Scripts/update-appcast.py \
             --tag "${tag}" \
             --short-version "${{ steps.package.outputs.short_version }}" \
@@ -476,7 +486,9 @@ jobs:
             --length "${{ steps.package.outputs.length }}" \
             --signature "${{ steps.sign.outputs.signature }}" \
             --repo "$GITHUB_REPOSITORY" \
-            --notes "${notes}"
+            --notes "${notes}" \
+            --notes-link "${notes_link}" \
+            --full-notes-link "${full_notes_link}"
 
           echo "--- appcast.xml ---"
           cat appcast.xml

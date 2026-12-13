@@ -4,5 +4,10 @@
   "releaseRepo": "sirpooya/AutoConnect",
   "updater": "sparkle",
   "releaseCommand": "git push origin v{version}",
-  "push": true
+  "push": true,
+  "notesStyle": "detailed",
+  "notes": "webpage",
+  "notesTitle": "AutoConnect",
+  "notesDir": "docs/updates",
+  "notesURL": "https://sirpooya.github.io/AutoConnect/updates"
 }
