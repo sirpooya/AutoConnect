@@ -10,12 +10,17 @@ section when a release is cut.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-13
+
+> Reconnects recover on their own after sleep, a Wi-Fi switch or starting offline.
+
+<!-- build: 21 -->
+
 ### Changed
 - Switching the VPN on while offline no longer fails: it waits for the network and connects as soon as it can, blocking the internet meanwhile if blocking is on.
 
 ### Fixed
 - The menu bar panel no longer flashes the Allow prompt for a moment when the app is already set up.
-- Reconnecting after a drop no longer sits waiting: retries start after 5 seconds instead of 30, never wait more than two minutes, and start at once when the network comes back.
 - Switching to another Wi-Fi network while connected no longer leaves the menu bar saying Connected over a dead tunnel. The app now notices the change at once and starts a fresh session.
 - Retries no longer count down or back off: the app checks every few seconds, and an unreachable gateway is retried until the network is back instead of giving up after a set number of tries.
 - The VPN no longer stays stuck on Reconnecting after the Mac wakes or the network returns: if the tunnel has not recovered within 10 seconds, a fresh session starts.
