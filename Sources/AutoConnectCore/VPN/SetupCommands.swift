@@ -125,6 +125,19 @@ public enum PrivilegedInstall {
     public static var openconnectPath: String { directory + "/openconnect" }
     public static var scriptPath: String { directory + "/vpnc-script" }
 
+    /// Whether the installed engine is the one this build ships, judged by the version each
+    /// reports rather than by their bytes.
+    ///
+    /// Bytes changed on every update even when OpenConnect did not: the engine is rebuilt and
+    /// re-signed with each release, and a local build signs it with a different identity again,
+    /// so a SHA-256 match asked for the password after every update. The installed copy is
+    /// root-owned, so nothing but the setup prompt can have put a different program there; what
+    /// is worth asking about is a new OpenConnect, and the version is exactly that.
+    public static func isCurrent(installedVersion: String?, bundledVersion: String?) -> Bool {
+        guard let installedVersion, let bundledVersion else { return false }
+        return installedVersion == bundledVersion
+    }
+
     /// What the earlier helper build left behind, removed by the same prompt.
     static let leftoverHelperDirectory = "/private/var/db/com.pooya.AutoConnect"
 

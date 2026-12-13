@@ -34,7 +34,9 @@ Each tag on [Releases](https://github.com/sirpooya/AutoConnect/releases) carries
 `AutoConnect-<version>.zip` built by GitHub Actions from a clean checkout. It is universal, so it
 runs on Apple Silicon and Intel.
 
-The published releases are **ad-hoc signed and not notarised**. macOS quarantines browser
+The published releases are **signed with an Apple Development certificate, not notarised**. The
+certificate is what lets an update keep reading the Keychain without asking for your password
+again (an ad-hoc signature changed with every build, so every update asked). macOS quarantines browser
 downloads of these releases, so clear that flag once:
 
 ```bash
