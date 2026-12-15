@@ -10,9 +10,27 @@ section when a release is cut.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-15
+
+> A stuck VPN recovers by itself, there is a Try Again button, and the internet stays blocked until the VPN is really back.
+
+<!-- build: 22 -->
+
+### Added
+- A Try Again button in the menu bar panel while the VPN is reconnecting or stuck. It starts a fresh connection right away, and the internet stays blocked if it was.
+
+### Changed
+- The connection log now shows the date, when the Mac slept and woke, and whether the sign-in window was visible.
+
 ### Fixed
 - Updating no longer asks for the Mac password to set up the VPN again, unless the update ships a new OpenConnect version.
-- Releases are now signed with a stable certificate, so after this update macOS stops asking for the login Keychain password on every update.
+- Cancelling a stuck reconnect and connecting again no longer exposes your real IP. With Block internet while reconnecting on, the internet stays blocked until the VPN is back. Switching the VPN off and straight back on now blocks it while you sign in, too.
+- The VPN no longer sits on Reconnecting for minutes when the connection freezes. After 15 seconds without a sign of life, AutoConnect starts a fresh session and opens the sign-in window.
+- The sign-in window now opens in front of your other windows, so a reconnect that needs your password is no longer missed.
+- The internet block no longer lifts before your traffic is really going through the VPN. On networks that block UDP, that left it open for about 14 seconds after every reconnect.
+- A sign-in page that stays empty is replaced with a new one by itself, the window no longer closes while you are typing in it, and leaving a sign-in unanswered no longer stops the retries.
+- Losing only the VPN's faster UDP channel no longer shows Reconnecting while the VPN is still working.
+- Automatic retries no longer pop the menu bar panel open.
 
 ## [1.13.0] - 2026-12-13
 
