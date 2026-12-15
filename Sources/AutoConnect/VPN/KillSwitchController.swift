@@ -5,6 +5,9 @@ import AutoConnectCore
 /// sudo (the rule the one-time setup installed).
 final class KillSwitchController: @unchecked Sendable {
     private let queue = DispatchQueue(label: "autoconnect.killswitch")
+    /// Lookups get a queue of their own. On `queue` they held up whatever came next for as long as a
+    /// dead resolver takes, which could be the block itself, or lifting it once the VPN was back.
+    private let lookups = DispatchQueue(label: "autoconnect.killswitch.lookups")
 
     /// Saved, so a block left by a crash is found and lifted at the next launch: without that the
     /// machine has no internet until a reboot, and nothing running that knows why.
@@ -40,9 +43,10 @@ final class KillSwitchController: @unchecked Sendable {
 
     /// Looks the hosts up while the network is healthy, so the next drop finds them ready.
     func prepare(hosts: [String]) {
-        queue.async { [self] in
+        lookups.async { [self] in
             let found = Self.resolve(hosts, within: 4)
-            if !found.isEmpty { known = Self.merged(known, found) }
+            guard !found.isEmpty else { return }
+            queue.async { [self] in known = Self.merged(found, known) }
         }
     }
 
@@ -50,23 +54,32 @@ final class KillSwitchController: @unchecked Sendable {
         queue.async { [self] in
             // First, block with what is already known: literal hosts (a gateway typed as an IP)
             // and the addresses from earlier lookups. No DNS on this path.
-            let immediate = Self.merged(known, hosts.filter(KillSwitchAddress.isLiteral))
-            let blocked = protect(immediate)
+            let immediate = Self.merged(hosts.filter(KillSwitchAddress.isLiteral), known)
+            let blocked = protect(immediate) || protect(immediate)
             Task { @MainActor in completion(blocked) }
 
-            // Then refresh: a sign-in host may have moved since it was looked up. Bounded, so a
-            // dead resolver costs a few seconds here and nothing on the block itself.
-            let found = Self.resolve(hosts, within: 4)
-            let refreshed = Self.merged(immediate, found)
-            guard blocked, refreshed != immediate else { return }
-            known = Self.merged(known, found)
-            _ = protect(refreshed)
+            // Then refresh: a sign-in host may have moved since it was looked up.
+            guard blocked else { return }
+            lookups.async { [self] in
+                let found = Self.resolve(hosts, within: 4)
+                queue.async { [self] in
+                    let refreshed = Self.merged(found, Self.merged(immediate, known))
+                    // The block may have been lifted while the lookup ran. It must not come back.
+                    guard engaged, Set(refreshed) != Set(immediate) else { return }
+                    known = refreshed
+                    _ = protect(refreshed)
+                }
+            }
         }
     }
 
+    /// Returns once everything asked so far has been done, which is a few hundredths of a second.
+    func waitUntilSettled() {
+        queue.sync {}
+    }
+
     private func protect(_ addresses: [String]) -> Bool {
-        let allowed = Array(addresses.prefix(192))
-        let rules = KillSwitch.ruleset(allowing: allowed)
+        let rules = KillSwitch.ruleset(allowing: addresses)
         guard Self.pfctl(KillSwitch.loadArguments, input: Data(rules.utf8))?.status == 0 else {
             DiagnosticLog.write("kill switch: could not load the block (is the one-time setup done?)")
             return false
@@ -83,7 +96,7 @@ final class KillSwitchController: @unchecked Sendable {
             }
             token = found
         }
-        DiagnosticLog.write("kill switch: internet blocked, \(allowed.count) addresses let through")
+        DiagnosticLog.write("kill switch: internet blocked, \(addresses.count) addresses let through")
         return true
     }
 
@@ -96,8 +109,11 @@ final class KillSwitchController: @unchecked Sendable {
         )
     }
 
-    private static func merged(_ a: [String], _ b: [String]) -> [String] {
-        Array(Set(a).union(b)).sorted().suffix(192).map { $0 }
+    /// Newest first, so a full list drops the oldest. Sorted as text it dropped whatever sorted
+    /// first, which in time could be the gateway itself, and nothing could ever reconnect.
+    private static func merged(_ newer: [String], _ older: [String]) -> [String] {
+        var seen = Set<String>()
+        return Array((newer + older).filter { seen.insert($0).inserted }.prefix(192))
     }
 
     func release(completion: @escaping @MainActor (Bool) -> Void) {

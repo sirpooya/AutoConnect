@@ -78,7 +78,6 @@ final class OpenConnectRunnerTests: XCTestCase {
         // endpoint. See OpenConnectDetailParsingTests.
         let noise = [
             "POST https://MFA-VPN.DKservices.ir:28015/",
-            "SSL negotiation with mfa-vpn.example.com",
             "Got CONNECT response: HTTP/1.1 200 OK",
             " is not a recognized network service.",
             "** Error: The parameters were not valid.",
@@ -165,15 +164,131 @@ final class OpenConnectRunnerTests: XCTestCase {
     /// Lines captured from a real session that died when the laptop lid closed. Before these were
     /// parsed, the UI kept claiming "Connected" for the whole five minutes openconnect spent
     /// failing to reconnect, which is the worst possible thing for a status display to do.
-    func testParsesDeadPeerDetection() {
-        XCTAssertEqual(
-            Event.parse(line: "DTLS Dead Peer Detection detected dead peer!"),
-            .peerDead
-        )
-        XCTAssertEqual(
-            Event.parse(line: "CSTP Dead Peer Detection detected dead peer!"),
-            .peerDead
-        )
+    func testParsesALostTunnel() {
+        for line in [
+            "CSTP Dead Peer Detection detected dead peer!",
+            "Read error on TLS session: 5",
+            "Write error on TLS session: 5",
+        ] {
+            XCTAssertEqual(Event.parse(line: line), .peerDead, line)
+        }
+    }
+
+    /// Losing the UDP channel alone is not losing the tunnel: openconnect carries on over TLS. Read
+    /// as a lost tunnel it left "Reconnecting..." up for good, since nothing else was coming.
+    func testLosingOnlyTheUDPChannelKeepsTheTunnelConnected() {
+        XCTAssertEqual(Event.parse(line: "DTLS Dead Peer Detection detected dead peer!"), .dtlsLost)
+        XCTAssertNil(Event.parse(line: "Write error on DTLS session: 5"))
+
+        let runner = connectedRunner()
+        say("DTLS Dead Peer Detection detected dead peer!", to: runner)
+        guard case .connected(let tunnel) = runner.state else {
+            return XCTFail("expected connected, got \(runner.state)")
+        }
+        XCTAssertFalse(tunnel.usingDTLS)
+    }
+
+    /// From a user's log, on a network that blocks UDP: "CSTP connected" at 11:57:37, the address
+    /// and the routes at 11:57:52. For those fourteen seconds nothing used the tunnel.
+    func testAFirstConnectIsNotConnectedUntilItHasAnAddress() {
+        let runner = OpenConnectRunner()
+        runner.starting()
+        say("SSL negotiation with mfa-vpn.example.com", to: runner)
+        say("CSTP connected. DPD 30, Keepalive 20", to: runner)
+        say("DTLS handshake failed: 2", to: runner)
+        XCTAssertEqual(runner.state, .connecting)
+
+        say("Configured as 10.250.230.21, with SSL connected and DTLS in progress", to: runner)
+        guard case .connected(let tunnel) = runner.state else {
+            return XCTFail("expected connected, got \(runner.state)")
+        }
+        XCTAssertFalse(tunnel.carriesDefaultRoute)
+
+        say("add net default: gateway 10.250.230.21", to: runner)
+        guard case .connected(let routed) = runner.state else { return XCTFail("still connected") }
+        XCTAssertTrue(routed.carriesDefaultRoute)
+    }
+
+    // MARK: - Freezing
+
+    private func say(_ line: String, to runner: OpenConnectRunner) {
+        runner.receive(Data((line + "\n").utf8))
+    }
+
+    private func connectedRunner() -> OpenConnectRunner {
+        let runner = OpenConnectRunner()
+        runner.starting()
+        for line in [
+            "Connected to 203.0.113.7:28015",
+            "SSL negotiation with mfa-vpn.example.com",
+            "CSTP connected. DPD 30, Keepalive 20",
+            "Established DTLS connection (using OpenSSL). Ciphersuite DTLSv1.2-ECDHE-AES256-GCM.",
+            "Configured as 10.250.232.188, with SSL connected and DTLS connected",
+        ] { say(line, to: runner) }
+        return runner
+    }
+
+    /// The freeze from a user's log, line for line: the handshake starts and nothing more is ever
+    /// printed.
+    func testAFrozenHandshakeIsSilence() {
+        let runner = connectedRunner()
+        say("CSTP Dead Peer Detection detected dead peer!", to: runner)
+        say("SSL negotiation with mfa-vpn.example.com", to: runner)
+
+        guard case .reconnecting = runner.state else {
+            return XCTFail("expected reconnecting, got \(runner.state)")
+        }
+        XCTAssertTrue(runner.isInHandshake)
+        XCTAssertLessThan(runner.silence(), 1)
+        XCTAssertEqual(runner.silence(at: SuspendingClock.now.advanced(by: .seconds(20))), 20, accuracy: 1)
+    }
+
+    /// A pause openconnect announced is not silence, or it would be taken for frozen while waiting
+    /// its turn, and the session thrown away with it.
+    func testAnAnnouncedPauseIsNotSilence() {
+        XCTAssertEqual(Event.parse(line: "sleep 20s, remaining timeout 20s"), .pausing(seconds: 20))
+
+        let runner = connectedRunner()
+        XCTAssertFalse(runner.isInHandshake, "the first one led to a tunnel")
+        say("CSTP Dead Peer Detection detected dead peer!", to: runner)
+        say("sleep 20s, remaining timeout 20s", to: runner)
+        say("add net 10.0.0.0: gateway 10.250.232.188", to: runner)
+        XCTAssertEqual(runner.silence(at: SuspendingClock.now.advanced(by: .seconds(19))), 0)
+        XCTAssertEqual(runner.silence(at: SuspendingClock.now.advanced(by: .seconds(30))), 10, accuracy: 1)
+    }
+
+    /// A reconnect nothing announced, seen only by the new handshake. Without this it ran under
+    /// "Connected", and one that froze there was watched by nothing.
+    func testANewHandshakeOnALiveTunnelIsAReconnect() {
+        let runner = connectedRunner()
+        guard case .connected = runner.state else { return XCTFail("the first handshake is not one") }
+        say("SSL negotiation with mfa-vpn.example.com", to: runner)
+        guard case .reconnecting = runner.state else {
+            return XCTFail("expected reconnecting, got \(runner.state)")
+        }
+        say("CSTP connected. DPD 30, Keepalive 20", to: runner)
+        guard case .connected = runner.state else {
+            return XCTFail("expected connected, got \(runner.state)")
+        }
+    }
+
+    /// In a user's log this reason came up ten times and not one of those reconnects recovered, so
+    /// it is reported as a changed network, which starts a fresh session at once.
+    func testALostAddressIsAChangedNetworkHoweverItIsReported() {
+        let endings = [
+            ["Failed to reconnect to host mfa-vpn.example.com: Can't assign requested address"],
+            ["Write error on TLS session: 5",
+             "0013D5F301000000:error:80000031:system library:tls_retry_write_records:"
+                + "Can't assign requested address:../openssl/tls_common.c:1961:failure"],
+        ]
+        for lines in endings {
+            let runner = connectedRunner()
+            for line in lines { say(line, to: runner) }
+            guard case .reconnecting(_, let reason) = runner.state else {
+                return XCTFail("expected reconnecting, got \(runner.state)")
+            }
+            XCTAssertEqual(reason, OpenConnectRunner.networkChangedReason, lines[0])
+        }
     }
 
     func testParsesFailedReconnectAttemptWithReason() {
@@ -214,7 +329,6 @@ final class OpenConnectRunnerTests: XCTestCase {
         let noise = [
             "route: writing to routing socket: File exists",
             "add host 93.113.226.130: gateway 10.250.232.188: File exists",
-            "sleep 10s, remaining timeout 300s",
             "delete net default: gateway 10.250.232.188",
             "route: writing to routing socket: Network is unreachable",
             "add net default: gateway 172.20.10.1: Network is unreachable",

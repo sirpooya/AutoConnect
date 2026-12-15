@@ -23,8 +23,13 @@ public final class GatewayClient: NSObject {
         /// up. A gateway that answered and refused is not this.
         public var isUnreachable: Bool {
             guard case .transport(let underlying) = self else { return false }
-            guard let code = (underlying as? URLError)?.code else { return false }
-            return Self.unreachableCodes.contains(code)
+            return Self.isUnreachable(underlying)
+        }
+
+        /// The same question for an error from anywhere else, such as the sign-in page's webview.
+        public static func isUnreachable(_ error: Error) -> Bool {
+            guard let code = (error as? URLError)?.code else { return false }
+            return unreachableCodes.contains(code)
         }
 
         static let unreachableCodes: Set<URLError.Code> = [

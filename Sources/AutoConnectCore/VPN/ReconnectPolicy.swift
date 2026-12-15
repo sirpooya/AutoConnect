@@ -43,16 +43,65 @@ public struct ReconnectPolicy {
     /// user flipped the switch by hand.
     public var selfHealGrace: TimeInterval = 10
 
-    /// Whether to stop waiting on openconnect's own reconnect and start a fresh session.
+    /// How long openconnect may say nothing in the middle of a handshake before it is taken for
+    /// frozen. A healthy one answers within a fifth of a second.
     ///
-    /// Asked `selfHealGrace` after the network came back or the Mac woke.
+    /// Measured from its last line, not from the drop: while it keeps reporting failed tries it is
+    /// working, and letting it finish keeps the session, which spares someone with no saved
+    /// password from typing it again.
+    public var handshakeLimit: TimeInterval = 15
+
+    /// The same anywhere else. Longer, because the quiet there is usually a connection waiting for
+    /// the network, and that heals: four of the ten reconnects that recovered by themselves in one
+    /// user's log took 19 to 50 seconds, with nothing said in between.
+    public var silenceLimit: TimeInterval = 40
+
+    /// Whether to stop waiting on openconnect's own reconnect and start a fresh session. Asked
+    /// every second for as long as it is reconnecting, so there is no event to miss.
+    ///
+    /// - Parameters:
+    ///   - silence: how long openconnect has said nothing, beyond any pause it announced.
+    ///   - isInHandshake: whether it went quiet waiting for the gateway's side of a handshake.
+    ///   - sinceRecovery: how long ago the network came back or the Mac woke, if either happened
+    ///     during this reconnect.
     public func shouldTakeOverSelfHeal(
-        isNetworkAvailable: Bool,
-        isTunnelSelfHealing: Bool,
-        wasConnectedBefore: Bool,
-        isAttemptInFlight: Bool
+        silence: TimeInterval,
+        isInHandshake: Bool,
+        sinceRecovery: TimeInterval?,
+        isNetworkAvailable: Bool
     ) -> Bool {
-        isNetworkAvailable && isTunnelSelfHealing && wasConnectedBefore && !isAttemptInFlight
+        // A fresh session needs the network as much as openconnect does.
+        guard isNetworkAvailable else { return false }
+        if let sinceRecovery, sinceRecovery >= selfHealGrace { return true }
+        return silence >= (isInHandshake ? handshakeLimit : silenceLimit)
+    }
+
+    /// What a failed attempt says about the gateway, which decides whether it counts.
+    public enum Failure: Equatable, Sendable {
+        /// The gateway answered and turned the attempt away. The only kind that counts.
+        case refused
+        /// The attempt never reached the gateway: no network, no route, a timeout.
+        case unreachable
+        /// The gateway answered, and the sign-in it asked for was not finished: nobody was there, or
+        /// its page would not load. Neither is the gateway refusing. Counted, five windows nobody
+        /// answered ended the retries, and there was no window to come back to. Kept apart from
+        /// `unreachable` because that one also raises the block on a first connect, and a slow
+        /// sign-in page is no reason to take a Mac offline that never had a tunnel.
+        case unfinished
+    }
+
+    /// How long a sign-in window may go without its page even starting to load. A healthy one
+    /// starts within two seconds, so this only ever means WebKit itself is stuck.
+    public var pageStartLimit: TimeInterval = 10
+
+    /// How long a sign-in page may go quiet while it is loading. The slowest sign-in on record that
+    /// still worked was quiet for 28 seconds, so this stays well clear of that.
+    public var pageQuietLimit: TimeInterval = 45
+
+    /// Whether a sign-in page is never going to appear. Only asked while one is loading: once it is
+    /// there, the quiet is somebody reading or typing.
+    public func isPageStalled(hasStarted: Bool, quiet: TimeInterval) -> Bool {
+        quiet >= (hasStarted ? pageQuietLimit : pageStartLimit)
     }
 
     public enum Decision: Equatable {
@@ -113,9 +162,8 @@ public struct ReconnectPolicy {
     /// What to do after a failed attempt.
     ///
     /// With no path at all this answers `.wait`: the network monitor starts the next attempt the
-    /// moment there is something to attempt over. A gateway that could not be reached
-    /// (`isUnreachable`) is tried again after `retryInterval`, indefinitely, and the caller does
-    /// not count it. Only the rest count towards giving up.
+    /// moment there is something to attempt over. Anything but a refusal is tried again after
+    /// `retryInterval`, indefinitely, and the caller does not count it.
     ///
     /// `lastFailure` is what the attempt that spent the final rung actually said. It leads the
     /// give-up message, because the count is not something anyone can act on and the cause is:
@@ -124,11 +172,11 @@ public struct ReconnectPolicy {
     public func decideAfterFailure(
         consecutiveFailures: Int,
         isNetworkAvailable: Bool = true,
-        isUnreachable: Bool = false,
+        failure: Failure = .refused,
         lastFailure: String? = nil
     ) -> Decision {
         guard isNetworkAvailable else { return .wait }
-        if isUnreachable { return .reconnect(after: retryInterval) }
+        guard failure == .refused else { return .reconnect(after: retryInterval) }
 
         guard consecutiveFailures < maxConsecutiveFailures else {
             let cause = lastFailure?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

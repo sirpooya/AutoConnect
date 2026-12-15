@@ -5,18 +5,56 @@ final class KillSwitchTests: XCTestCase {
 
     // MARK: - When
 
+    private func blocks(
+        enabled: Bool = true, hadTunnel: Bool = true, isBlocking: Bool = false,
+        _ state: KillSwitch.State
+    ) -> Bool {
+        KillSwitch.shouldBlock(
+            enabled: enabled, hadTunnel: hadTunnel, isBlocking: isBlocking, state: state
+        )
+    }
+
     func testBlocksOnlyInTheGapAfterATunnelExisted() {
-        XCTAssertTrue(KillSwitch.shouldBlock(enabled: true, hadTunnel: true, state: .reconnecting))
-        XCTAssertTrue(KillSwitch.shouldBlock(enabled: true, hadTunnel: true, state: .failed),
-                      "giving up is not the user agreeing to go out unprotected")
-        XCTAssertFalse(KillSwitch.shouldBlock(enabled: true, hadTunnel: true, state: .connected))
-        XCTAssertFalse(KillSwitch.shouldBlock(enabled: true, hadTunnel: true, state: .idle))
+        XCTAssertTrue(blocks(.reconnecting))
+        XCTAssertTrue(blocks(.failed), "giving up is not the user agreeing to go out unprotected")
+        XCTAssertFalse(blocks(.connected))
+        XCTAssertFalse(blocks(.idle), "disconnecting a working tunnel never blocks")
     }
 
     func testFirstConnectAndSwitchedOffNeverBlock() {
-        XCTAssertFalse(KillSwitch.shouldBlock(enabled: true, hadTunnel: false, state: .reconnecting))
-        XCTAssertFalse(KillSwitch.shouldBlock(enabled: true, hadTunnel: false, state: .failed))
-        XCTAssertFalse(KillSwitch.shouldBlock(enabled: false, hadTunnel: true, state: .reconnecting))
+        XCTAssertFalse(blocks(hadTunnel: false, .reconnecting))
+        XCTAssertFalse(blocks(hadTunnel: false, .failed))
+        XCTAssertFalse(blocks(enabled: false, .reconnecting))
+    }
+
+    /// The leak from a user's log: cancel a stuck reconnect, connect again, and everything went
+    /// out around the VPN until the new tunnel was up.
+    func testCancellingAndConnectingAgainKeepsTheBlockUntilTheTunnelIsBack() {
+        var isBlocking = false
+        func step(hadTunnel: Bool, _ state: KillSwitch.State) -> Bool {
+            isBlocking = blocks(hadTunnel: hadTunnel, isBlocking: isBlocking, state)
+            return isBlocking
+        }
+        XCTAssertTrue(step(hadTunnel: true, .reconnecting))
+        XCTAssertTrue(step(hadTunnel: false, .idle), "cancelled")
+        XCTAssertTrue(step(hadTunnel: false, .reconnecting), "connecting again")
+        XCTAssertTrue(step(hadTunnel: false, .failed), "the gateway refused")
+        XCTAssertTrue(step(hadTunnel: false, .idle), "error dismissed")
+        XCTAssertFalse(step(hadTunnel: true, .connected))
+        XCTAssertFalse(step(hadTunnel: false, .idle), "an ordinary disconnect afterwards")
+    }
+
+    /// "Connected" comes before the routes are in the tunnel, by fourteen seconds on one user's
+    /// network. A block that is up holds until they are; one that is not is never started by it.
+    func testTheBlockWaitsForTheRoutes() {
+        XCTAssertTrue(blocks(isBlocking: true, .settling))
+        XCTAssertFalse(blocks(isBlocking: false, .settling), "an ordinary connect is not a drop")
+    }
+
+    func testTurningItOffLiftsABlockInEveryState() {
+        for state in [KillSwitch.State.idle, .reconnecting, .failed, .settling, .connected] {
+            XCTAssertFalse(blocks(enabled: false, isBlocking: true, state), "\(state)")
+        }
     }
 
     // MARK: - The ruleset

@@ -20,7 +20,8 @@ final class SAMLLoginController: NSObject {
         case tokenMissing(cookieName: String)
         case gatewayReportedError(String)
         case certificateRejected(expected: String, actual: String?)
-        case navigationFailed(String)
+        case navigationFailed(String, isNetwork: Bool = false)
+        case pageStalled
 
         /// True for the failures another identical attempt cannot clear.
         ///
@@ -32,8 +33,19 @@ final class SAMLLoginController: NSObject {
             switch self {
             case .gatewayReportedError, .certificateRejected:
                 return true
-            case .cancelled, .timedOut, .tokenMissing, .navigationFailed:
+            case .cancelled, .timedOut, .tokenMissing, .navigationFailed, .pageStalled:
                 return false
+            }
+        }
+
+        /// What this says about the gateway, for the retries.
+        var failure: ReconnectPolicy.Failure {
+            switch self {
+            case .timedOut, .pageStalled, .navigationFailed(_, isNetwork: true):
+                return .unfinished
+            case .cancelled, .tokenMissing, .gatewayReportedError, .certificateRejected,
+                 .navigationFailed:
+                return .refused
             }
         }
 
@@ -55,8 +67,10 @@ final class SAMLLoginController: NSObject {
                     The sign-in page presented an unexpected certificate. \
                     Expected \(expected), got \(actual ?? "none").
                     """
-            case .navigationFailed(let detail):
+            case .navigationFailed(let detail, _):
                 return "The sign-in page could not be loaded: \(detail)"
+            case .pageStalled:
+                return "The sign-in page did not open."
             }
         }
     }
@@ -66,11 +80,23 @@ final class SAMLLoginController: NSObject {
     private let timeout: TimeInterval
     private let filler: LoginFormFiller?
 
-    private var window: NSWindow?
+    private var window: SignInWindow?
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<String, Error>?
     private var timeoutTask: Task<Void, Never>?
+    private var stallTask: Task<Void, Never>?
     private var hasFinished = false
+
+    /// When the page last did anything, and how far it has got. See `watchForStall`.
+    private var lastPageEvent = SuspendingClock.now
+    private var hasStartedLoading = false
+    /// True until the page being loaded is there to be read.
+    private var isLoadingPage = true
+
+    /// Whether the window is on screen yet, and whether it may wait to see if it is needed.
+    private var isShown = false
+    private let waitsForAutofill: Bool
+    private static let autofillHeadStart: TimeInterval = 10
 
     /// Set when autofill has bowed out, so the reason can be shown next to the form instead of
     /// leaving the user wondering why nothing was typed.
@@ -88,8 +114,10 @@ final class SAMLLoginController: NSObject {
         authRequest: ConfigAuth.AuthRequest,
         profile: VPNProfile,
         credentials: LoginFormFiller.Credentials? = nil,
+        isAutomatic: Bool = false,
         timeout: TimeInterval = 300
     ) {
+        waitsForAutofill = isAutomatic && !(credentials?.password ?? "").isEmpty
         self.authRequest = authRequest
         self.profile = profile
         self.timeout = timeout
@@ -104,9 +132,15 @@ final class SAMLLoginController: NSObject {
         try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             presentWindow()
+            watchForStall()
 
             timeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(self?.timeout ?? 300))
+                // Not under somebody's hands: what they were typing would be lost, and the rest of
+                // it would go to whatever app comes forward.
+                while !Task.isCancelled, self?.isBeingUsed == true {
+                    try? await Task.sleep(for: .seconds(5))
+                }
                 guard !Task.isCancelled else { return }
                 self?.finish(with: .failure(LoginError.timedOut))
             }
@@ -123,6 +157,38 @@ final class SAMLLoginController: NSObject {
         guard !hasFinished else { return }
         DiagnosticLog.write("login: cancelled from outside, closing the sign-in window")
         finish(with: .failure(LoginError.cancelled))
+    }
+
+    /// Ends a sign-in whose page is never going to appear, so it can be tried again in a new window.
+    ///
+    /// WebKit times out its own requests, but only once it has made one, and not reliably then: a
+    /// webview whose network process is stuck never starts and reports nothing, and a page that
+    /// went quiet after the password was sent has sat there for four minutes.
+    private func watchForStall() {
+        lastPageEvent = SuspendingClock.now
+        let policy = ReconnectPolicy()
+        stallTask = Task { @MainActor [weak self] in
+            while true {
+                try? await Task.sleep(for: .seconds(1), clock: .suspending)
+                guard let self, !Task.isCancelled, !self.hasFinished else { return }
+                let quiet = self.lastPageEvent.duration(to: SuspendingClock.now) / .seconds(1)
+                guard self.isLoadingPage,
+                      policy.isPageStalled(hasStarted: self.hasStartedLoading, quiet: quiet)
+                else { continue }
+                DiagnosticLog.write(
+                    "login: the page \(self.hasStartedLoading ? "went quiet" : "never started loading") "
+                        + "for \(Int(quiet))s"
+                )
+                self.finish(with: .failure(LoginError.pageStalled))
+                return
+            }
+        }
+    }
+
+    /// Logs something the page did, and notes that it is alive.
+    private func pageDid(_ event: String) {
+        lastPageEvent = SuspendingClock.now
+        DiagnosticLog.write("login: \(event)")
     }
 
     // MARK: - Window
@@ -160,7 +226,7 @@ final class SAMLLoginController: NSObject {
         webView.customUserAgent = nil
         self.webView = webView
 
-        let window = NSWindow(
+        let window = SignInWindow(
             contentRect: webView.frame,
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
@@ -173,14 +239,52 @@ final class SAMLLoginController: NSObject {
         window.isReleasedWhenClosed = false
         self.window = window
 
+        Task { @MainActor in
+            await purgeStaleGatewayCookies()
+            self.lastPageEvent = SuspendingClock.now
+            self.webView?.load(URLRequest(url: self.authRequest.loginURL))
+        }
+    }
+
+    /// Puts the window on screen, once there is something on it.
+    ///
+    /// Not before: a page that cannot load would otherwise be an empty window blinking over
+    /// everything at every retry. An attempt nobody asked for, with a password saved, waits longer,
+    /// because it usually needs nobody at all.
+    private func showWindow() {
+        guard !isShown, !hasFinished, let window else { return }
+        isShown = true
+
         // A menu-bar-only app is normally not focusable, so the policy has to change or the user
         // cannot type into the form. WindowActivation counts claims and restores accessory mode.
         WindowActivation.claim()
-        window.makeKeyAndOrderFront(nil)
 
-        Task { @MainActor in
-            await purgeStaleGatewayCookies()
-            self.webView?.load(URLRequest(url: self.authRequest.loginURL))
+        // A reconnect opens this with nobody having clicked anything, and macOS then refuses to
+        // bring the app forward: the window landed behind the others, or on another Space under a
+        // full-screen app, and the user saw a VPN stuck on "Waiting for sign-in" and cancelled.
+        // Floating, so clicking back into another app cannot bury it again.
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        logWindowState(after: .seconds(1))
+    }
+
+    /// Whether somebody typed or clicked in the window within the last minute.
+    private var isBeingUsed: Bool {
+        guard let lastInput = window?.lastInput else { return false }
+        return lastInput.duration(to: .now) < .seconds(60)
+    }
+
+    /// Records whether the sign-in window can actually be seen, and whether it takes typing.
+    private func logWindowState(after delay: Duration) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, let window = self.window else { return }
+            DiagnosticLog.write(
+                "login: window visible=\(window.occlusionState.contains(.visible)) "
+                    + "key=\(window.isKeyWindow) app active=\(NSApp.isActive)"
+            )
         }
     }
 
@@ -231,7 +335,7 @@ final class SAMLLoginController: NSObject {
         webView?.removeFromSuperview()
         webView = nil
         // Hand back the claim taken when the window opened.
-        WindowActivation.release()
+        if isShown { WindowActivation.release() }
     }
 
     private func finish(with result: Result<String, Error>) {
@@ -240,6 +344,8 @@ final class SAMLLoginController: NSObject {
 
         timeoutTask?.cancel()
         timeoutTask = nil
+        stallTask?.cancel()
+        stallTask = nil
         dismissWindow()
 
         let continuation = self.continuation
@@ -315,8 +421,18 @@ final class SAMLLoginController: NSObject {
 
 extension SAMLLoginController: WKNavigationDelegate {
 
+    /// The page is there to be read. Earlier than `didFinish`, which waits for the last script on it.
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        isLoadingPage = false
+        guard waitsForAutofill else { return showWindow() }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(Self.autofillHeadStart))
+            self?.showWindow()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        DiagnosticLog.write("login: loaded \(DiagnosticLog.redact(webView.url))")
+        pageDid("loaded \(DiagnosticLog.redact(webView.url))")
 
         // The cookie may be set before the nominated final URL is reached, so check on every
         // completed navigation rather than only at the end.
@@ -340,6 +456,7 @@ extension SAMLLoginController: WKNavigationDelegate {
 
         filler.onGiveUp = { [weak self] reason in
             self?.autofillNotice = reason
+            self?.showWindow()
         }
 
         Task { @MainActor in
@@ -355,9 +472,12 @@ extension SAMLLoginController: WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        DiagnosticLog.write(
-            "login: navigating to \(DiagnosticLog.redact(navigationAction.request.url))"
-        )
+        if navigationAction.targetFrame?.isMainFrame ?? true {
+            hasStartedLoading = true
+            isLoadingPage = true
+            if let host = navigationAction.request.url?.host { visitedHosts.insert(host) }
+        }
+        pageDid("navigating to \(DiagnosticLog.redact(navigationAction.request.url))")
 
         // The app relaxes App Transport Security wholesale, because no gateway is known ahead of
         // time and the ones this exists for negotiate suites ATS refuses. That relaxation applies
@@ -383,8 +503,8 @@ extension SAMLLoginController: WKNavigationDelegate {
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
         if let response = navigationResponse.response as? HTTPURLResponse {
-            DiagnosticLog.write(
-                "login: response \(response.statusCode) from "
+            pageDid(
+                "response \(response.statusCode) from "
                     + "\(DiagnosticLog.redact(navigationResponse.response.url))"
             )
         }
@@ -417,7 +537,17 @@ extension SAMLLoginController: WKNavigationDelegate {
         )
         // Cancelled navigations are routine: redirects and our own teardown both produce them.
         guard nsError.code != NSURLErrorCancelled else { return }
-        finish(with: .failure(LoginError.navigationFailed(error.localizedDescription)))
+        finish(with: .failure(LoginError.navigationFailed(
+            error.localizedDescription,
+            isNetwork: GatewayClient.ClientError.isUnreachable(error)
+        )))
+    }
+
+    /// The page's own process died, which macOS does to one left open through a sleep or under
+    /// memory pressure. What is left is an empty window that will never do anything again.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        DiagnosticLog.write("login: the page's process ended, leaving an empty window")
+        finish(with: .failure(LoginError.pageStalled))
     }
 
     /// The gateway certificate has no trusted signer, so the pin is what establishes trust.
@@ -439,9 +569,7 @@ extension SAMLLoginController: WKNavigationDelegate {
         guard challenge.protectionSpace.host.caseInsensitiveCompare(gatewayHost) == .orderedSame,
               let expected = profile.normalizedCertificateSHA1
         else {
-            DiagnosticLog.write(
-                "login: system trust for \(challenge.protectionSpace.host) (not the pinned gateway)"
-            )
+            pageDid("system trust for \(challenge.protectionSpace.host) (not the pinned gateway)")
             return completionHandler(.performDefaultHandling, nil)
         }
 
@@ -451,8 +579,8 @@ extension SAMLLoginController: WKNavigationDelegate {
         }
 
         let fingerprint = GatewayClient.sha1Fingerprint(of: leaf)
-        DiagnosticLog.write(
-            "login: pin check for \(challenge.protectionSpace.host) "
+        pageDid(
+            "pin check for \(challenge.protectionSpace.host) "
                 + "\(fingerprint == expected ? "matched" : "MISMATCH (\(fingerprint))")"
         )
         if fingerprint == expected {
@@ -469,7 +597,28 @@ extension SAMLLoginController: WKNavigationDelegate {
 // MARK: - Window closing
 
 extension SAMLLoginController: NSWindowDelegate {
+    /// Covered or uncovered: by another window, a locked screen, a display going to sleep.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        DiagnosticLog.write(
+            "login: window \(window.occlusionState.contains(.visible) ? "visible" : "hidden")"
+        )
+    }
+
     func windowWillClose(_ notification: Notification) {
         finish(with: .failure(LoginError.cancelled))
+    }
+}
+
+/// The sign-in window, which remembers when somebody last used it.
+private final class SignInWindow: NSWindow {
+    private(set) var lastInput: ContinuousClock.Instant?
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown, .leftMouseDown, .rightMouseDown: lastInput = .now
+        default: break
+        }
+        super.sendEvent(event)
     }
 }

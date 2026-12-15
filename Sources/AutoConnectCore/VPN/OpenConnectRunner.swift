@@ -131,6 +131,9 @@ public final class OpenConnectRunner {
     /// with a fresh session at once, rather than waiting out openconnect's doomed retries.
     public static let networkChangedReason = "The network changed."
 
+    /// How the system words a connection made from an address this Mac no longer has.
+    private static let addressLostWords = "Can't assign requested address"
+
     // MARK: - Output parsing
 
     /// Recognises the lines that matter in openconnect's output. Pure, so the whole state
@@ -145,15 +148,23 @@ public final class OpenConnectRunner {
         case disconnected
         /// The gateway endpoint reached, as host:port.
         case gatewayEndpoint(String)
-        /// Dead peer detection fired: the tunnel is up on paper but carrying nothing. openconnect
-        /// starts retrying on its own from here.
+        /// The tunnel's TLS connection is gone: dead peer detection fired, or a read or write on it
+        /// failed. It is up on paper but carrying nothing, and openconnect starts retrying.
         case peerDead
+        /// Only the UDP channel is gone. The tunnel carries on over TLS while openconnect tries to
+        /// open it again, so this is slower, not down.
+        case dtlsLost
         /// One of openconnect's own reconnect attempts failed. Carries its reason.
         case reconnectAttemptFailed(String)
         /// A write failed because this Mac's address under the tunnel is gone: the network
         /// changed (another Wi-Fi, a new DHCP lease). openconnect's own reconnect cannot recover
         /// from that, because the host route to the gateway left with the old address.
         case localAddressLost
+        /// openconnect is opening a new TLS connection to the gateway. On a live tunnel that means
+        /// the old one is gone, whether or not it said why first.
+        case handshaking
+        /// openconnect announced a pause before its next attempt, and will say nothing until then.
+        case pausing(seconds: TimeInterval)
         /// openconnect exhausted its retry window and is giving up.
         case reconnectFailed
         /// Negotiated protocol version, bulk cipher, and the full suite string.
@@ -255,9 +266,20 @@ public final class OpenConnectRunner {
                 return nil
             }
 
-            // "DTLS Dead Peer Detection detected dead peer!" and the CSTP equivalent. The tunnel
-            // is nominally up but carrying nothing, which is what a closed laptop lid produces.
-            if trimmed.contains("Dead Peer Detection detected dead peer") {
+            // "DTLS Dead Peer Detection detected dead peer!". openconnect falls back to TLS and
+            // keeps the tunnel (dtls.c), so on its own this is not a lost tunnel. Read as one, it
+            // left a working VPN under "Reconnecting..." with nothing ever coming to clear it. When
+            // the network really is gone the CSTP line below follows within a second.
+            if trimmed.hasPrefix("DTLS Dead Peer Detection") {
+                return .dtlsLost
+            }
+
+            // "CSTP Dead Peer Detection detected dead peer!", which is what a closed laptop lid
+            // produces, and "Read error on TLS session: 5", which starts the same reconnect.
+            if trimmed.contains("Dead Peer Detection detected dead peer")
+                || trimmed.hasPrefix("Read error on TLS session")
+                || trimmed.hasPrefix("Write error on TLS session")
+            {
                 return .peerDead
             }
 
@@ -265,6 +287,18 @@ public final class OpenConnectRunner {
             // per-attempt line, since both contain "reconnect failed".
             if trimmed.hasPrefix("Reconnect failed") || trimmed.contains("reconnect failed;") {
                 return .reconnectFailed
+            }
+
+            // "SSL negotiation with mfa-vpn..."
+            if trimmed.hasPrefix("SSL negotiation with ") {
+                return .handshaking
+            }
+
+            // "sleep 10s, remaining timeout 30s"
+            if trimmed.hasPrefix("sleep "), trimmed.contains("remaining timeout"),
+               let seconds = TimeInterval(trimmed.dropFirst("sleep ".count).prefix { $0.isNumber })
+            {
+                return .pausing(seconds: seconds)
             }
 
             // "Failed to reconnect to host mfa-vpn...: Can't assign requested address"
@@ -275,7 +309,7 @@ public final class OpenConnectRunner {
 
             // "...:tls_retry_write_records:Can't assign requested address:..." after a write
             // error. Checked after the reconnect lines above, which carry the same words.
-            if trimmed.contains("Can't assign requested address") {
+            if trimmed.contains(addressLostWords) {
                 return .localAddressLost
             }
 
@@ -391,6 +425,26 @@ public final class OpenConnectRunner {
     private var recentOutput: [String] = []
     private static let recentOutputLimit = 6
 
+    /// From when openconnect has owed a line: the last one it printed, or the end of the pause that
+    /// line announced.
+    private var silentSince = SuspendingClock.now
+
+    /// How long openconnect has said nothing while it should have been working.
+    ///
+    /// Silence is the only sign of its worst failure. During the TLS handshake it waits for the
+    /// gateway with no time limit at all (`select` with a null timeout, openssl.c), and
+    /// `--reconnect-timeout` counts only the pauses between attempts, never an attempt itself. An
+    /// answer that never comes therefore freezes it for good, with nothing printed. Three of eight
+    /// reconnects in one user's log ended that way. Counted on the suspending clock, so a Mac that
+    /// was asleep is not taken for one that was waiting.
+    public func silence(at now: SuspendingClock.Instant = SuspendingClock.now) -> TimeInterval {
+        max(0, silentSince.duration(to: now) / .seconds(1))
+    }
+
+    /// True from the start of a handshake with the gateway until it leads somewhere. The one place
+    /// openconnect freezes, and a step that otherwise answers in a fraction of a second.
+    public private(set) var isInHandshake = false
+
     public private(set) var state: State = .disconnected {
         didSet {
             guard state != oldValue else { return }
@@ -405,6 +459,7 @@ public final class OpenConnectRunner {
     public func starting() {
         isRunning = true
         tunnel = Tunnel()
+        silentSince = SuspendingClock.now
         state = .connecting
     }
 
@@ -421,6 +476,8 @@ public final class OpenConnectRunner {
 
     private func receiveLine(_ data: Data) {
         let line = String(decoding: data, as: UTF8.self)
+        // Never earlier than a pause already announced: a stray line during one does not end it.
+        silentSince = max(silentSince, SuspendingClock.now)
         onOutputLine?(line)
         remember(line: line)
         handle(line: line)
@@ -435,6 +492,13 @@ public final class OpenConnectRunner {
 
     private func handle(line: String) {
         guard let event = OutputEvent.parse(line: line) else { return }
+
+        switch event {
+        case .handshaking: isInHandshake = true
+        case .connected, .pausing, .peerDead, .reconnectAttemptFailed, .reconnectFailed,
+             .disconnected: isInHandshake = false
+        default: break
+        }
 
         switch event {
         case .assignedAddress(let address):
@@ -474,22 +538,47 @@ public final class OpenConnectRunner {
             if case .connected = state { state = .connected(tunnel) }
 
         case .connected:
-            if tunnel.connectedAt == nil { tunnel.connectedAt = Date() }
+            // "CSTP connected" is the gateway answering, not traffic going through. On a first
+            // connect the device and the routes come only after the UDP handshake, which takes
+            // fourteen seconds to give up where UDP is blocked: said here, "Connected" lifted the
+            // internet block that long before anything used the tunnel. `assignedAddress` says it
+            // then. On a reconnect the device and routes are still there, so this is the moment.
+            guard tunnel.assignedIP != nil else { return }
             state = .connected(tunnel)
+
+        case .dtlsLost:
+            tunnel.usingDTLS = false
+            if case .connected = state { state = .connected(tunnel) }
 
         case .peerDead:
             // Keep the tunnel details so the UI can still show what it was, but stop calling it
             // connected: from here nothing is getting through.
             state = .reconnecting(tunnel, reason: nil)
 
+        case .handshaking:
+            // Only on a live tunnel: the first connect opens with the same line. A tunnel that
+            // ended in a read error never reports a dead peer, so this was the one sign of it, and
+            // without it a reconnect that then froze sat under "Connected" with nothing watching.
+            if case .connected = state { state = .reconnecting(tunnel, reason: nil) }
+
+        case .pausing(let seconds):
+            silentSince = SuspendingClock.now.advanced(by: .seconds(seconds))
+
         case .reconnectAttemptFailed(let reason):
-            state = .reconnecting(tunnel, reason: reason)
+            // The address under the tunnel is gone, so every later try fails the same way: in a
+            // user's log not one of them ever recovered. Said as what it is, so the controller
+            // starts a fresh session rather than watching the rest of them fail.
+            let isHopeless = reason == Self.addressLostWords
+            state = .reconnecting(tunnel, reason: isHopeless ? Self.networkChangedReason : reason)
 
         case .localAddressLost:
-            // Only a live tunnel can lose its footing; during openconnect's own retries the same
-            // words are just another failed attempt.
-            if case .connected = state {
+            // Also straight after `peerDead`: a failed write on the TLS session is reported first
+            // and explained on the next line.
+            switch state {
+            case .connected, .reconnecting(_, reason: nil):
                 state = .reconnecting(tunnel, reason: Self.networkChangedReason)
+            default:
+                break
             }
 
         case .reconnectFailed:

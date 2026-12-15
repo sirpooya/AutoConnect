@@ -50,7 +50,7 @@ bundle a menu-bar app needs. **Anything worth testing belongs in `AutoConnectCor
 
 ```
 Sources/
-├── AutoConnectCore/                      # pure logic, no UI, 329 tests
+├── AutoConnectCore/                      # pure logic, no UI, 342 tests
 │   ├── Crypto/
 │   │   ├── Base32.swift              # RFC 4648 decode + encode
 │   │   └── TOTP.swift                # RFC 6238 / RFC 4226 truncation
@@ -339,7 +339,15 @@ Summary of the behavior contract:
 - **The kill switch blocks the reconnect gap, nothing else.** With Block internet while
   reconnecting on (it needs Reconnect automatically), a pf ruleset in the anchor
   `com.apple/autoconnect` drops all outbound traffic from the moment a tunnel that existed is lost
-  until it is back, the user disconnects, or a give-up error is dismissed. A first connect that
+  until it is back. **Once up, only a live tunnel ends it** (`shouldBlock`'s `isBlocking`), not a
+  cancel and not a dismissed error: cancelling a stuck reconnect and connecting again is how people
+  recover, and lifting the block on the cancel leaked a user's real IP for up to 2.5 minutes. The way
+  out by hand is the Settings switch. An Unblock button was built and the user had it removed.
+  **"CSTP connected" is not connected.** openconnect prints it before the UDP handshake, and sets the
+  device and routes only after: 14 seconds later where UDP is blocked, with nothing using the tunnel.
+  A first connect is connected at "Configured as", and a block that is up holds until the default
+  route is in (`KillSwitch.State.settling`). `teardownTunnelProcess` waits for the block first.
+  Disconnecting a working tunnel never blocks. A first connect that
   is working through its steps never blocks; one switched on while the gateway is unreachable does,
   because the user asked for the tunnel and it is now waiting on the network like a drop would
   (`reportFailure` sets `userHasConnected` for that case only). Let through: DNS, DHCP, the local network, the gateway, and every host the last sign-ins
@@ -375,10 +383,35 @@ Summary of the behavior contract:
   gateway left with the old address, and waiting them out showed "Connected" for 48s over a dead
   tunnel.
   **openconnect's own reconnect gets 10 seconds after the network returns or the Mac wakes**
-  (`ReconnectPolicy.selfHealGrace`, `VPNController.watchSelfHeal`), then a fresh session replaces
+  (`ReconnectPolicy.selfHealGrace`, `VPNController.watchReconnect`), then a fresh session replaces
   it. A reconnect begun before a sleep froze and never spoke again, with its gateway route pointing
   into its own dead tunnel, and sat on "Reconnecting..." over a working network until the switch
   was flipped by hand.
+  **A reconnect is watched every second, for silence** (`VPNController.watchReconnect`,
+  `OpenConnectRunner.silence`). openconnect waits for the TLS handshake with no time limit
+  (`select` with a null timeout, openssl.c), and `--reconnect-timeout` counts only its pauses, so an
+  answer that never comes freezes it (three of eight reconnects in one user's log, all just after a
+  wake). 15 seconds without a line in a handshake is a freeze, 40 anywhere else, both beyond a pause
+  it announced: a quiet TCP connect healed by itself after 19 to 50 seconds four times in that log,
+  which spares someone with no saved password from typing it. Off with automatic reconnecting off.
+  "Can't assign requested address" never recovered in ten out of ten, so that one starts over at once.
+  "DTLS Dead Peer Detection" alone is not a drop: the tunnel carries on over TLS.
+- **Try Again is cancel and connect without "Not connected" in between** (`VPNController.tryAgain`),
+  so the block holds. Plain blue text at the end of the line saying why the tunnel is down
+  (the user asked for both), shown while reconnecting, retrying or
+  failed, and on any connect step that runs over 20 seconds.
+- **Off and on again within 10 seconds counts as a recovery** (`isFlippingBackOn`), so the block goes
+  up: a dead tunnel reads "Connected" for up to a minute, and that flip leaked the whole sign-in.
+- **The sign-in window opens floating, on every Space.** A reconnect opens it with no click behind
+  it. When the user is busy in another app macOS refuses the activation, and `makeKeyAndOrderFront`
+  then leaves the window behind that app: reproduced with Chrome in front. In one user's log 5 of the
+  12 windows the app opened while they were there were missed and cancelled. It goes up once its page
+  has arrived, and an automatic attempt with a saved password waits 10 seconds more, since it usually
+  needs nobody. The log says whether it was visible and key, and when the Mac slept and woke. Over
+  another app's full screen it is untested.
+- **Only a refusal counts towards giving up** (`ReconnectPolicy.Failure`). A sign-in nobody answered,
+  or a page that would not load, is offered again for as long as it takes. A page that never starts
+  (10s), goes quiet while loading (45s) or loses its web process is replaced.
 
 ## Features / Behavior (authenticator half)
 - Menu bar dropdown lists each account with issuer, label, live code, and a shrinking progress ring/bar for the period.

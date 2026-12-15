@@ -75,7 +75,19 @@ final class ReconnectPolicyTests: XCTestCase {
         XCTAssertEqual(
             policy.decideAfterFailure(
                 consecutiveFailures: policy.maxConsecutiveFailures + 50,
-                isUnreachable: true
+                failure: .unreachable
+            ),
+            .reconnect(after: policy.retryInterval)
+        )
+    }
+
+    /// Nobody at the desk is not a gateway refusing, and nor is a page that would not load. Five
+    /// unanswered windows in a row ended the retries.
+    func testAnUnfinishedSignInIsNeverGivenUpOn() {
+        XCTAssertEqual(
+            policy.decideAfterFailure(
+                consecutiveFailures: policy.maxConsecutiveFailures + 50,
+                failure: .unfinished
             ),
             .reconnect(after: policy.retryInterval)
         )
@@ -224,38 +236,62 @@ final class ReconnectPolicyTests: XCTestCase {
 
     // MARK: - Network changes
 
-    /// The case from the logs: openconnect still "reconnecting" over a working network after a
-    /// sleep, saying nothing, until the switch was flipped by hand.
-    func testTakesOverAStalledSelfHealOnceTheNetworkIsBack() {
-        XCTAssertEqual(policy.selfHealGrace, 10)
-        XCTAssertTrue(
-            policy.shouldTakeOverSelfHeal(
-                isNetworkAvailable: true,
-                isTunnelSelfHealing: true,
-                wasConnectedBefore: true,
-                isAttemptInFlight: false
-            )
+    private func takesOver(
+        silence: TimeInterval, inHandshake: Bool = true, sinceRecovery: TimeInterval? = nil,
+        network: Bool = true
+    ) -> Bool {
+        policy.shouldTakeOverSelfHeal(
+            silence: silence, isInHandshake: inHandshake, sinceRecovery: sinceRecovery,
+            isNetworkAvailable: network
         )
     }
 
-    func testLeavesSelfHealAloneWhenItIsOverOrCannotWork() {
-        let cases: [(network: Bool, healing: Bool, connectedBefore: Bool, inFlight: Bool)] = [
-            (false, true, true, false), // no network: a fresh session would fail too
-            (true, false, true, false), // openconnect already recovered
-            (true, true, false, false), // the user never connected
-            (true, true, true, true),   // an attempt of ours is already running
-        ]
-        for c in cases {
-            XCTAssertFalse(
-                policy.shouldTakeOverSelfHeal(
-                    isNetworkAvailable: c.network,
-                    isTunnelSelfHealing: c.healing,
-                    wasConnectedBefore: c.connectedBefore,
-                    isAttemptInFlight: c.inFlight
-                ),
-                "\(c)"
-            )
+    /// Frozen in a handshake with nothing to set a timer off: no wake, no network change. That is
+    /// how a user was left on "Reconnecting..." until they cancelled by hand.
+    func testReplacesAReconnectFrozenInTheHandshake() {
+        XCTAssertFalse(takesOver(silence: policy.handshakeLimit - 1))
+        XCTAssertTrue(takesOver(silence: policy.handshakeLimit))
+        XCTAssertLessThanOrEqual(policy.handshakeLimit, 20)
+    }
+
+    /// Waiting for the network is not frozen. These are the reconnects in a user's log that came
+    /// back by themselves; cutting the first three short would have cost a typed password each.
+    func testGivesAQuietReconnectTimeToHeal() {
+        for healedAfter in [19.3, 30.7, 35.8] {
+            XCTAssertFalse(takesOver(silence: healedAfter, inHandshake: false), "\(healedAfter)s")
         }
+        XCTAssertTrue(takesOver(silence: policy.silenceLimit, inHandshake: false))
+    }
+
+    /// Still "reconnecting" over a working network after a sleep or an outage, however chatty.
+    func testReplacesAReconnectThatDidNotRecoverWithTheNetwork() {
+        XCTAssertFalse(takesOver(silence: 0, sinceRecovery: policy.selfHealGrace - 1))
+        XCTAssertTrue(takesOver(silence: 0, sinceRecovery: policy.selfHealGrace))
+    }
+
+    /// With no network a fresh session would fail too, so openconnect is left to it.
+    func testLeavesAReconnectAloneWhileTheNetworkIsDown() {
+        XCTAssertFalse(takesOver(silence: 600, sinceRecovery: 600, network: false))
+    }
+
+    // MARK: - A sign-in page that never appears
+
+    func testASignInPageIsOnlyStalledOnceItHasHadLongEnough() {
+        XCTAssertFalse(policy.isPageStalled(hasStarted: false, quiet: 5))
+        XCTAssertTrue(policy.isPageStalled(hasStarted: false, quiet: policy.pageStartLimit))
+
+        // The slowest sign-in on record that still worked went quiet for 28 seconds.
+        XCTAssertFalse(policy.isPageStalled(hasStarted: true, quiet: 28))
+        XCTAssertTrue(policy.isPageStalled(hasStarted: true, quiet: policy.pageQuietLimit))
+    }
+
+    func testAPageThatCouldNotBeReachedIsUnreachable() {
+        XCTAssertTrue(GatewayClient.ClientError.isUnreachable(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+        ))
+        XCTAssertFalse(GatewayClient.ClientError.isUnreachable(
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)
+        ))
     }
 
     /// The important negative case: never tear down a healthy tunnel because Wi-Fi blinked.
