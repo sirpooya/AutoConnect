@@ -334,7 +334,8 @@ struct SettingsView: View {
         }
         .padding(.top, 6)
         SettingsFootnote(
-            text: "Pauses internet access while the VPN is reconnecting. Disconnecting yourself never blocks it."
+            text: "Pauses internet access from a VPN drop until the VPN is back, even if you cancel. "
+                + "Disconnecting a working VPN never blocks it."
         )
     }
 

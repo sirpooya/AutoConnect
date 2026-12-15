@@ -53,7 +53,10 @@ struct VPNSection: View {
             // Between automatic attempts: why the last one ended, on the row the reconnecting
             // state already uses, so the block gains no third line.
             if case .retrying(let status) = shown, let detail = status.detailText {
-                detailRow(icon: "arrow.triangle.2.circlepath", text: detail)
+                detailRow(
+                    icon: "arrow.triangle.2.circlepath", text: detail,
+                    offersTryAgain: offersTryAgain
+                )
             }
 
             // While openconnect retries by itself, say so and say why. The address shown above is
@@ -61,7 +64,8 @@ struct VPNSection: View {
             if case .reconnecting = shown {
                 detailRow(
                     icon: "arrow.triangle.2.circlepath",
-                    text: vpn.reconnectReason ?? "The tunnel stopped responding."
+                    text: vpn.reconnectReason ?? "The tunnel stopped responding.",
+                    offersTryAgain: offersTryAgain
                 )
             }
 
@@ -72,8 +76,14 @@ struct VPNSection: View {
                     icon: "lock.fill",
                     text: vpn.phase.isWorking
                         ? "Internet blocked until the VPN is back."
-                        : "Internet blocked. Dismiss the error or disconnect to lift it."
+                        : "Internet blocked until the VPN is back. You can turn blocking off in Settings.",
+                    offersTryAgain: offersTryAgain && !hasReasonRow
                 )
+            } else if offersTryAgain, !hasReasonRow {
+                HStack {
+                    Spacer(minLength: 0)
+                    tryAgainButton
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -178,7 +188,7 @@ struct VPNSection: View {
     private var statusText: String { shown.label }
 
     /// A secondary line under the status: the reason a tunnel dropped, or the plan for it.
-    private func detailRow(icon: String, text: String) -> some View {
+    private func detailRow(icon: String, text: String, offersTryAgain: Bool = false) -> some View {
         HStack(spacing: 6) {
             Image(systemName: icon)
                 .font(.system(size: 9))
@@ -190,8 +200,22 @@ struct VPNSection: View {
                 .lineLimit(2)
 
             Spacer(minLength: 0)
+
+            if offersTryAgain { tryAgainButton }
         }
         .padding(.top, 2)
+    }
+
+    private var offersTryAgain: Bool { isConfigured && vpn.canTryAgain }
+
+    /// Whether the row under the status that says why the tunnel is down is on screen. Try Again sits
+    /// on it when it is, and on the line below when it is not.
+    private var hasReasonRow: Bool {
+        switch shown {
+        case .reconnecting, .failed: true
+        case .retrying(let status): status.detailText != nil
+        default: false
+        }
     }
 
     /// The gateway this connection dials. Not the username: that is the account row below, and
@@ -401,6 +425,9 @@ struct VPNSection: View {
             .foregroundStyle(didCopyLog ? Color.green : Color.secondary)
 
             Spacer(minLength: 0)
+
+            // Here in a failure: the end of the message itself is the button that dismisses it.
+            if offersTryAgain { tryAgainButton }
         }
         // Indented under the message, past the glyph, so it reads as belonging to it.
         .padding(.leading, 15)
@@ -442,6 +469,20 @@ struct VPNSection: View {
                 .controlSize(.small)
                 .keyboardShortcut("k")
         }
+    }
+
+    /// Starts over without going through "Not connected", so whatever is stuck is left behind and the
+    /// internet stays blocked. Plain blue text at the end of the line that says what is wrong. Filled and beside the switch, it competed with the switch.
+    private var tryAgainButton: some View {
+        Button { vpn.tryAgain() } label: {
+            Text("Try Again")
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.blue)
+                .fixedSize()
+                .contentShape(Rectangle().inset(by: -5))
+        }
+            .buttonStyle(.plain)
+            .help("Connect again now. The internet stays blocked if it is.")
     }
 
     /// What stands in for the switch until there is something to connect to.

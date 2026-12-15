@@ -370,7 +370,9 @@ The tradeoff: anything running as you can use that rule to start OpenConnect as 
 any time with `sudo rm /etc/sudoers.d/autoconnect`.
 
 The reconnect block allows DNS, DHCP, local network traffic, and the gateway and sign-in hosts.
-Internet access resumes when the VPN is back or you disconnect.
+Internet access resumes when the VPN is back. Cancelling a reconnect keeps the block, so connecting
+again never exposes your address; to go online without the VPN, turn the block off in Settings.
+Disconnecting a working VPN never blocks anything.
 
 ## Verifying correctness
 

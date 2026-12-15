@@ -274,10 +274,10 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
         // A menu bar app is not active by default, and an inactive app's controls refuse first
         // responder, which would make anything typeable in the panel untypeable.
         //
-        // Only activate while the app is still accessory-only. If a real window is open the app
-        // is already `.regular` and already active, and activating again asks AppKit to restore
-        // "the app's window", which surfaces the Settings scene as a stray blank panel.
-        if !WindowActivation.hasOpenWindow {
+        // Asked of the app, not guessed from its windows. An open window used to be taken for an
+        // active app, but a sign-in window that opened by itself leaves the app in the background,
+        // and the panel then came up with a first click that did nothing.
+        if !NSApp.isActive {
             NSApp.activate(ignoringOtherApps: true)
         }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

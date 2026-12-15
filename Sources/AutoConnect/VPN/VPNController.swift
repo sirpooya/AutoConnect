@@ -92,8 +92,18 @@ final class VPNController: ObservableObject {
             }
             // A new attempt re-resolves what the block lets through: the network has just come
             // back, and the addresses learned before it went may have moved.
+            if phase.isConnectedPhase != oldValue.isConnectedPhase { waitForRoutes() }
             let attemptStarted = phase == .contactingGateway && oldValue != .contactingGateway
             updateKillSwitch(refresh: attemptStarted)
+            if phase.label != oldValue.label { timeStep() }
+            // Here rather than beside each assignment, so nothing can say "reconnecting" unwatched.
+            if case .reconnecting = phase {
+                if case .reconnecting = oldValue {} else {
+                    reconnectBegan = SuspendingClock.now
+                    recoveredAt = nil
+                }
+                watchReconnect()
+            }
             // Learn the reconnect's addresses while the network works, so a block can go up
             // instantly when it does not.
             if case .connected = phase, !(oldValue.isConnectedPhase), killSwitchEnabled {
@@ -155,6 +165,13 @@ final class VPNController: ObservableObject {
         didSet {
             UserDefaults.standard.set(autoReconnect, forKey: "autoconnect.autoReconnect")
             autoReconnect ? scheduleRenewal() : cancelRenewal()
+            // Turning it off takes the queued retry with it, so a row still saying "Retrying..." had
+            // nothing behind it, and turning it back on put the block up over that for good.
+            if case .retrying(let status) = phase, !isPreview {
+                if autoReconnect { triggerReconnect() } else {
+                    phase = .failed(status.reason ?? Self.droppedReason)
+                }
+            }
             updateKillSwitch()
         }
     }
@@ -184,6 +201,9 @@ final class VPNController: ObservableObject {
     private var renewalTask: Task<Void, Never>?
     private var pathMonitors: [NWPathMonitor] = []
     private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    /// When the Mac last went to sleep, so the wake line in the log can say for how long.
+    private var sleptAt: Date?
     /// Set when a stale gateway route was found but could not be removed automatically.
     private var staleRouteHint = false
     /// Set when this launch adopted a tunnel it did not start, so Disconnect still works.
@@ -499,6 +519,15 @@ final class VPNController: ObservableObject {
             consecutiveFailures = 0
         }
 
+        // Connecting while the internet is blocked is getting back a tunnel that dropped, however
+        // it was asked for. Cancelling had cleared this, and the next connect then stopped at the
+        // first thing that went wrong, with the internet still off.
+        //
+        // So is switching off and on again: a tunnel can be dead for a minute before openconnect
+        // says so, and until then the panel shows "Connected" over nothing. An ordinary disconnect
+        // does not block, so that flip had the Mac online without the VPN for the whole sign-in.
+        if killSwitchWanted || isFlippingBackOn { userHasConnected = true }
+
         // Deliberately not `userHasConnected` here. It gates the retry ladder, and set at the
         // top of an attempt it made asking to connect indistinguishable from having connected,
         // so a first connect that failed on something settled went onto the ladder instead of
@@ -512,9 +541,15 @@ final class VPNController: ObservableObject {
 
         connectTask = Task { [weak self] in
             // The sign-in window takes focus, which would otherwise dismiss the transient panel
-            // before the user could see the result.
-            await PanelPin.pinned {
-                await self?.runConnectSequence(generation: generation)
+            // before the user could see the result. Only for a connect somebody clicked: letting
+            // go of the pin shows the panel, so every automatic attempt ended by opening it over
+            // whatever the user was doing, as often as every few seconds while a gateway was away.
+            if userInitiated {
+                await PanelPin.pinned {
+                    await self?.runConnectSequence(generation: generation, isAutomatic: false)
+                }
+            } else {
+                await self?.runConnectSequence(generation: generation, isAutomatic: true)
             }
             // Only when it is still ours. A renewal cancels this task and starts another, and
             // clearing the handle blindly left the controller believing nothing was in flight,
@@ -522,6 +557,15 @@ final class VPNController: ObservableObject {
             guard let self, generation == self.connectGeneration else { return }
             self.connectTask = nil
         }
+    }
+
+    /// When, and from which connection, the user last switched off a tunnel that was up.
+    private var switchedOff: (at: ContinuousClock.Instant, profileID: UUID)?
+
+    /// Whether this connect is the second half of switching off and on again.
+    private var isFlippingBackOn: Bool {
+        guard let switchedOff, switchedOff.profileID == profile.id else { return false }
+        return switchedOff.at.duration(to: .now) < .seconds(10)
     }
 
     /// Moves the phase on behalf of one connect sequence, and drops anything a superseded sequence
@@ -539,14 +583,16 @@ final class VPNController: ObservableObject {
     /// them scheduled anything at all. An attempt that died reaching the gateway simply stopped,
     /// which is the other half of "it should have kept trying": the ladder existed but only a
     /// tunnel that had already been built could get onto it.
-    private func reportFailure(_ message: String, unreachable: Bool = false, generation: Int) {
+    private func reportFailure(
+        _ message: String, _ failure: ReconnectPolicy.Failure = .refused, generation: Int
+    ) {
         guard generation == connectGeneration else { return }
 
         // Asking to connect while the gateway cannot be reached is asking for the tunnel once the
         // network is back, not for an error. From here the attempt is on the retry loop, and the
         // block covers the wait like any other gap. A failure the gateway caused still lands on
         // the screen, which is why this is not set at the top of every connect.
-        if unreachable || !isNetworkAvailable, autoReconnect, !userHasConnected {
+        if failure == .unreachable || !isNetworkAvailable, autoReconnect, !userHasConnected {
             DiagnosticLog.write("connect: gateway unreachable, waiting for it")
             userHasConnected = true
         }
@@ -555,11 +601,11 @@ final class VPNController: ObservableObject {
         // `.failed` on the way to a queued retry was not free: the notifier reads every phase, so
         // a transient drop announced "VPN failed" and then, three seconds later, "reconnecting".
         if autoReconnect, userHasConnected,
-           scheduleRetryAfterFailure(reason: message, unreachable: unreachable) { return }
+           scheduleRetryAfterFailure(reason: message, failure) { return }
         phase = .failed(message)
     }
 
-    private func runConnectSequence(generation: Int) async {
+    private func runConnectSequence(generation: Int, isAutomatic: Bool) async {
         // However this ends, the login is over. Held while it runs so a disconnect can close its
         // window; left behind on a failure it would be a window nobody can close from outside.
         //
@@ -584,24 +630,28 @@ final class VPNController: ObservableObject {
             let client = GatewayClient(profile: profile)
             let authRequest = try await client.requestAuthentication()
 
+            // The answer can arrive in the same moment this attempt is replaced, too late for the
+            // cancel to stop it. Going on would open a second sign-in window beside the new one.
+            guard generation == connectGeneration else { return }
+
             // Before the sign-in window exists: it pins the gateway too, and so does openconnect,
             // and both read the profile.
-            if let renewed = client.renewedCertificate {
-                guard generation == connectGeneration else { return }
-                adoptRenewedCertificate(renewed)
-            }
+            if let renewed = client.renewedCertificate { adoptRenewedCertificate(renewed) }
 
             // Step 2.
             report(.awaitingLogin, generation: generation)
             let login = SAMLLoginController(
                 authRequest: authRequest,
                 profile: profile,
-                credentials: autofillCredentials()
+                credentials: autofillCredentials(),
+                isAutomatic: isAutomatic
             )
             self.login = login
+            // However it ends. A host the block has never seen cannot load, so it never came to the
+            // end of a sign-in either, and was never let through: remembered on the way, the next
+            // attempt reaches it.
+            defer { rememberSignInHosts(login.visitedHosts) }
             let ssoToken = try await login.obtainSSOToken()
-
-            rememberSignInHosts(login.visitedHosts)
 
             // Remember which identity provider this gateway uses, so Settings can offer that
             // site's saved password first. Nothing depends on it being right.
@@ -653,7 +703,9 @@ final class VPNController: ObservableObject {
                 // has already refused.
                 report(.failed(error.errorDescription ?? "\(error)"), generation: generation)
             } else {
-                reportFailure(error.errorDescription ?? "\(error)", generation: generation)
+                reportFailure(
+                    error.errorDescription ?? "\(error)", error.failure, generation: generation
+                )
             }
         } catch let error as GatewayClient.ClientError {
             DiagnosticLog.write("gateway error: \(error)")
@@ -672,7 +724,9 @@ final class VPNController: ObservableObject {
                 )
             } else {
                 reportFailure(
-                    error.description, unreachable: error.isUnreachable, generation: generation
+                    error.description,
+                    error.isUnreachable ? .unreachable : .refused,
+                    generation: generation
                 )
             }
         } catch {
@@ -857,7 +911,7 @@ final class VPNController: ObservableObject {
 
         case .reconnecting(let tunnel, let reason):
             // openconnect is retrying on its own. Show it honestly and leave it to try; our own
-            // policy takes over only if it gives up.
+            // policy takes over if it gives up, and `watchReconnect` if it freezes.
             phase = .reconnecting(tunnel, reason: reason)
             setStatsPolling(false)
 
@@ -910,7 +964,9 @@ final class VPNController: ObservableObject {
     /// Returns whether the phase now describes what is going to happen, so the caller does not
     /// overwrite it with a settled `.failed` that is not true.
     @discardableResult
-    private func scheduleRetryAfterFailure(reason: String? = nil, unreachable: Bool = false) -> Bool {
+    private func scheduleRetryAfterFailure(
+        reason: String? = nil, _ failure: ReconnectPolicy.Failure = .refused
+    ) -> Bool {
         guard !isPreview else { return false }
 
         // A retry is already queued and `phase` is already the `.retrying` that describes it.
@@ -922,7 +978,7 @@ final class VPNController: ObservableObject {
         let decision = policy.decideAfterFailure(
             consecutiveFailures: consecutiveFailures + 1,
             isNetworkAvailable: isNetworkAvailable,
-            isUnreachable: unreachable,
+            failure: failure,
             lastFailure: reason
         )
 
@@ -935,8 +991,8 @@ final class VPNController: ObservableObject {
         }
 
         cancelRenewal()
-        // An attempt that never reached the gateway is not held against it.
-        if !unreachable { consecutiveFailures += 1 }
+        // Only a refusal is held against the gateway.
+        if failure == .refused { consecutiveFailures += 1 }
 
         switch decision {
         case .giveUp(let giveUpReason):
@@ -1004,15 +1060,86 @@ final class VPNController: ObservableObject {
             phase = .reconnecting(live, reason: reason)
         }
 
+        abandonAttempt()
         if let error = teardownTunnelProcess() {
             isRenewing = false
             phase = .failed(error)
             return
         }
 
+        connect(userInitiated: false)
+    }
+
+    /// Ends the attempt in flight, if there is one, together with its sign-in window, and makes
+    /// sure nothing it still has to say is heard.
+    ///
+    /// Cancelling the task is not enough while a sign-in is on screen: it is parked on a
+    /// continuation the window will never resume, so the window itself has to be told to go. A
+    /// retry once skipped that, which leaves the old window up beside the new one, and a password
+    /// typed into it goes nowhere.
+    private func abandonAttempt() {
+        connectGeneration += 1
+        login?.cancel()
+        login = nil
         connectTask?.cancel()
         connectTask = nil
-        connect(userInitiated: false)
+    }
+
+    // MARK: - Trying again by hand
+
+    /// True once one step of a connect has gone on for longer than a working one does.
+    @Published private(set) var isStepSlow = false
+    private var stepTimer: Task<Void, Never>?
+    private static let slowStep: TimeInterval = 20
+
+    private func timeStep() {
+        stepTimer?.cancel()
+        if isStepSlow { isStepSlow = false }
+        guard phase.isWorking, !isPreview else { return }
+        stepTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.slowStep))
+            guard !Task.isCancelled else { return }
+            self?.isStepSlow = true
+        }
+    }
+
+    /// Whether the panel offers Try Again: the VPN should be up and is not. A first connect that is
+    /// simply working through its steps does not need it, unless one of them is taking too long.
+    var canTryAgain: Bool {
+        switch phase {
+        case .idle, .connected:
+            return false
+        case .reconnecting, .retrying, .failed:
+            return true
+        case .contactingGateway, .awaitingLogin:
+            return userHasConnected || isStepSlow
+        case .exchangingToken, .startingTunnel:
+            // Nearly there, and the last step takes 14 seconds where UDP is blocked. Offering to
+            // start over from here would cost somebody their password for nothing.
+            return isStepSlow
+        }
+    }
+
+    /// Gives up on whatever is running and starts over now.
+    ///
+    /// What someone looking at "Reconnecting..." did by hand was cancel and connect again. That
+    /// goes through "Not connected", which is them saying stop. This never does: the internet stays
+    /// blocked throughout, and the retries still own whatever comes next.
+    func tryAgain() {
+        guard !isPreview else {
+            onPreviewConnectRequest?(true)
+            return
+        }
+        guard canTryAgain else { return }
+
+        DiagnosticLog.write("user: Try Again, from \(phase.label)")
+        cancelRenewal()
+        abandonAttempt()
+        if let error = teardownTunnelProcess() {
+            phase = .failed(error)
+            return
+        }
+        connect()
     }
 
     /// Forgets the current runner, so nothing it says afterwards is acted on.
@@ -1029,6 +1156,11 @@ final class VPNController: ObservableObject {
     /// started a second one beside it.
     @discardableResult
     private func teardownTunnelProcess() -> String? {
+        // openconnect puts the ordinary route back as it exits. A renewal raises the block and
+        // takes the tunnel down in the same breath, so without this the two raced, and everything
+        // on the Mac could go out beside the VPN until the block was in.
+        if killSwitchWanted { killSwitch.waitUntilSettled() }
+
         if let tunnel = sudoTunnel {
             tunnel.stop()
             sudoTunnel = nil
@@ -1165,15 +1297,34 @@ final class VPNController: ObservableObject {
     private func startSleepWakeObservers() {
         guard !isPreview, wakeObserver == nil else { return }
 
+        // Only for the log. A gap in it reads as a hang unless it says the Mac was asleep.
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sleptAt = Date()
+                DiagnosticLog.write("system: going to sleep")
+            }
+        }
+
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.logWake()
                 self?.handleWake()
             }
         }
+    }
+
+    private func logWake() {
+        let slept = sleptAt.map { " after \(Int(Date().timeIntervalSince($0)))s asleep" } ?? ""
+        sleptAt = nil
+        DiagnosticLog.write("system: woke\(slept)")
     }
 
     /// After waking, a tunnel that looks connected may be carrying nothing. Verify the interface
@@ -1196,6 +1347,10 @@ final class VPNController: ObservableObject {
                 return Self.interfaceExists(interface)
             }.value
 
+            // Asked again, because the wait is long enough for an attempt to have started: without
+            // this the wake started a second one over it.
+            guard !isAttemptInFlight else { return }
+
             guard exists else {
                 triggerReconnect()
                 return
@@ -1204,37 +1359,54 @@ final class VPNController: ObservableObject {
             // The device survived, so let openconnect's own detection run; it will report a dead
             // peer if nothing is getting through, which lands us in .reconnecting.
             statsReader.reset()
-            watchSelfHeal(after: "wake")
+            recoveredAt = SuspendingClock.now
         }
     }
 
-    private var selfHealWatch: Task<Void, Never>?
+    private var reconnectWatch: Task<Void, Never>?
+    /// When the current reconnect began, and when the network came back or the Mac woke since.
+    private var reconnectBegan = SuspendingClock.now
+    private var recoveredAt: SuspendingClock.Instant?
 
-    /// Gives openconnect's own reconnect `selfHealGrace` to finish, then replaces it.
+    /// Looks at openconnect's own reconnect every second for as long as the phase says one is
+    /// running, and replaces it when it has frozen (`OpenConnectRunner.silence`) or has not
+    /// recovered soon enough after the network did.
     ///
-    /// A reconnect that began before a sleep can freeze and never speak again, and nothing else
-    /// ever looks: the wake check sees the device still up, and the network coming back only acts
-    /// on a tunnel it thinks is down. Started when the network returns and after a wake.
-    private func watchSelfHeal(after trigger: String) {
-        guard !isPreview else { return }
-        selfHealWatch?.cancel()
-        let generation = runnerGeneration
-        selfHealWatch = Task { @MainActor [weak self] in
-            guard let grace = self?.policy.selfHealGrace else { return }
-            try? await Task.sleep(for: .seconds(grace))
-            guard let self, !Task.isCancelled, self.runnerGeneration == generation,
-                  self.autoReconnect,
-                  self.policy.shouldTakeOverSelfHeal(
-                      isNetworkAvailable: self.isNetworkAvailable,
-                      isTunnelSelfHealing: self.isTunnelSelfHealing,
-                      wasConnectedBefore: self.userHasConnected,
-                      isAttemptInFlight: self.isAttemptInFlight
-                  )
-            else { return }
-            DiagnosticLog.write(
-                "network: still reconnecting \(Int(grace))s after \(trigger), starting a fresh session"
-            )
-            self.triggerReconnect()
+    /// A look every second rather than a timer per event: the freeze is openconnect saying nothing,
+    /// and a timer set off by something happening cannot catch nothing happening.
+    private func watchReconnect() {
+        // Not with automatic reconnecting off. Dialling is not this app's to decide then, and
+        // closing the frozen tunnel would only put everything on the open network, with no block to
+        // stop it. Try Again is on screen.
+        guard !isPreview, autoReconnect, reconnectWatch == nil else { return }
+
+        reconnectWatch = Task { @MainActor [weak self] in
+            defer { self?.reconnectWatch = nil }
+            while true {
+                try? await Task.sleep(for: .seconds(1), clock: .suspending)
+                guard let self, !Task.isCancelled, self.isTunnelSelfHealing else { return }
+
+                let now = SuspendingClock.now
+                // An adopted tunnel has no output to listen to, so it has been silent throughout.
+                let silence = self.runner?.silence(at: now)
+                    ?? self.reconnectBegan.duration(to: now) / .seconds(1)
+                let sinceRecovery = self.recoveredAt.map { $0.duration(to: now) / .seconds(1) }
+                guard !self.isRetryScheduled, self.policy.shouldTakeOverSelfHeal(
+                    silence: silence,
+                    isInHandshake: self.runner?.isInHandshake ?? false,
+                    sinceRecovery: sinceRecovery,
+                    isNetworkAvailable: self.isNetworkAvailable
+                ) else { continue }
+
+                DiagnosticLog.write(
+                    "reconnect: openconnect silent for \(Int(silence))s"
+                        + (sinceRecovery.map { ", \(Int($0))s after the network or the Mac came back" } ?? "")
+                        + ", replacing it"
+                )
+                // Brings the sign-in window up when the sign-in needs somebody.
+                self.renew(reason: Self.droppedReason)
+                return
+            }
         }
     }
 
@@ -1321,20 +1493,14 @@ final class VPNController: ObservableObject {
         // An explicit disconnect is an instruction, not a fault: cancel any pending retry and
         // clear the "user wanted this" flag so nothing dials back in behind their back.
         cancelRenewal()
+        if isConnected { switchedOff = (.now, profile.id) }
         userHasConnected = false
         consecutiveFailures = 0
         // Whatever a renewal was doing, this supersedes it: the tunnel is going down and staying
         // down, which is worth reporting even if a renewal was mid-flight.
         isRenewing = false
 
-        // Cancelling the task is not enough while a sign-in is on screen: it is parked on a
-        // continuation the window will never resume. Tell the window itself to go.
-        login?.cancel()
-        login = nil
-
-        connectGeneration += 1
-        connectTask?.cancel()
-        connectTask = nil
+        abandonAttempt()
 
         let stopError = teardownTunnelProcess()
         stopClock()
@@ -1364,9 +1530,9 @@ final class VPNController: ObservableObject {
             return
         }
 
-        // Back again while openconnect is still reconnecting, for whatever reason: give it the
-        // grace, then replace it if it has not recovered.
-        if available, case .reconnecting = phase { watchSelfHeal(after: "the network came back") }
+        // Back again while openconnect is still reconnecting, for whatever reason: it has the
+        // grace from here to recover, and is replaced if it has not.
+        if available { recoveredAt = SuspendingClock.now }
 
         // Back again, and openconnect never noticed: a short outage can leave its connection
         // intact, in which case it prints nothing and the phase would stay "reconnecting" over
@@ -1382,6 +1548,22 @@ final class VPNController: ObservableObject {
                   reason == Self.networkDroppedReason,
                   case .connected(let tunnel) = self.runner?.state
             else { return }
+
+            // openconnect has said nothing, which is also what a tunnel does in the half minute
+            // before it finds out that the network it ran on is gone. The route to the gateway says
+            // it now: still by way of a router that is not on this network means a dead tunnel.
+            let gateway = tunnel.gatewayEndpoint.flatMap { $0.split(separator: ":").first.map(String.init) }
+            let isStranded = await Task.detached(priority: .userInitiated) {
+                guard let gateway, case .stale = RoutePreflight.check(address: gateway) else { return false }
+                return true
+            }.value
+            guard self.runnerGeneration == generation, self.isTunnelSelfHealing else { return }
+            if isStranded {
+                DiagnosticLog.write("network: back, but not the one the tunnel was on")
+                self.triggerReconnect()
+                return
+            }
+
             DiagnosticLog.write("network: back, and the tunnel survived the outage")
             self.phase = .connected(tunnel)
         }
@@ -1392,9 +1574,29 @@ final class VPNController: ObservableObject {
     private var killSwitchState: KillSwitch.State {
         switch phase {
         case .idle: return .idle
-        case .connected: return .connected
+        case .connected(let tunnel):
+            return tunnel.carriesDefaultRoute || hasRouteWaitEnded ? .connected : .settling
         case .failed: return .failed
         default: return .reconnecting
+        }
+    }
+
+    /// True once a connected tunnel has had time to set its routes. One that carries only some of
+    /// the traffic never reports a default route, so waiting for that line alone would block it
+    /// for good.
+    private var hasRouteWaitEnded = false
+    private var routeWait: Task<Void, Never>?
+    private static let routeWaitLimit: TimeInterval = 2
+
+    private func waitForRoutes() {
+        routeWait?.cancel()
+        hasRouteWaitEnded = false
+        guard !isPreview, phase.isConnectedPhase else { return }
+        routeWait = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.routeWaitLimit))
+            guard let self, !Task.isCancelled else { return }
+            self.hasRouteWaitEnded = true
+            self.updateKillSwitch()
         }
     }
 
@@ -1406,6 +1608,7 @@ final class VPNController: ObservableObject {
         let block = KillSwitch.shouldBlock(
             enabled: killSwitchEnabled && autoReconnect,
             hadTunnel: userHasConnected,
+            isBlocking: killSwitchWanted,
             state: killSwitchState
         )
 

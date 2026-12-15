@@ -6,7 +6,7 @@ import Foundation
 /// rebuilt, and for those seconds (or minutes, through a retry countdown) every app's traffic goes
 /// straight out over the plain network under the user's real address. The block is a packet
 /// filter (`pf`) ruleset in an anchor of its own, loaded only for that gap and flushed the moment
-/// the tunnel is back or the user disconnects.
+/// the tunnel is back or the user turns blocking off.
 ///
 /// It is not per app: macOS only filters by app through a Network Extension, which needs an Apple
 /// entitlement. pf filters by address, which is enough to let the reconnect itself through.
@@ -21,18 +21,30 @@ public enum KillSwitch {
     /// first connect that is simply working through its steps never blocks anything, while one
     /// switched on over a dead network blocks until the tunnel is up, as a drop would.
     /// Blocking covers the reconnect gap and a reconnect that gave up (`failed`), because giving up
-    /// is not the user agreeing to go out unprotected. Dismissing the error or disconnecting is.
-    public static func shouldBlock(enabled: Bool, hadTunnel: Bool, state: State) -> Bool {
-        guard enabled, hadTunnel else { return false }
+    /// is not the user agreeing to go out unprotected.
+    ///
+    /// `isBlocking` is whether the block is already wanted, and once it is, only a tunnel ends it:
+    /// cancelling a stuck reconnect or its sign-in, then connecting again, is how people recover,
+    /// and lifting the block on the cancel exposed them for the whole of the next connect.
+    /// Disconnecting a working tunnel still never blocks. The way out by hand is either switch
+    /// in Settings, which arrives here as `enabled: false`.
+    public static func shouldBlock(
+        enabled: Bool, hadTunnel: Bool, isBlocking: Bool, state: State
+    ) -> Bool {
+        guard enabled else { return false }
         switch state {
-        case .reconnecting, .failed: return true
-        case .connected, .idle: return false
+        case .connected: return false
+        case .idle, .settling: return isBlocking
+        case .reconnecting, .failed: return hadTunnel || isBlocking
         }
     }
 
     /// The controller's phase, reduced to what the kill switch cares about.
     public enum State: Equatable, Sendable {
         case idle
+        /// Connected, but the routes are not in the tunnel yet. A block that is up stays up until
+        /// they are, or the first packets go out beside the VPN instead of through it.
+        case settling
         case connected
         /// Any working state after a tunnel existed: openconnect retrying, a queued retry, or one
         /// of the four connect steps.
