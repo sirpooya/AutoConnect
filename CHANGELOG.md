@@ -10,6 +10,12 @@ section when a release is cut.
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-31
+
+> The VPN reconnects after a restart, shows its country as a flag, and switching it off always gives your internet back.
+
+<!-- build: 23 -->
+
 ### Added
 - Optional coloured status dot in the menu bar icon: green when connected, orange while connecting or reconnecting. Turn it on in Settings > General > Menu bar.
 - A flag beside the connection name shows which country your traffic is leaving from: looked up again on every connect, and shown only while the VPN is connected.
