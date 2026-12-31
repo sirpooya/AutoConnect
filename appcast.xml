@@ -14,6 +14,20 @@
         <description>Most recent changes to AutoConnect.</description>
         <language>en</language>
         <item>
+            <title>1.15.0</title>
+            <pubDate>Thu, 31 Dec 2026 16:29:47 +0000</pubDate>
+            <sparkle:version>23</sparkle:version>
+            <sparkle:shortVersionString>1.15.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://sirpooya.github.io/AutoConnect/updates/app.html</sparkle:releaseNotesLink>
+            <sparkle:fullReleaseNotesLink>https://sirpooya.github.io/AutoConnect/updates/</sparkle:fullReleaseNotesLink>
+            <enclosure
+                url="https://github.com/sirpooya/AutoConnect/releases/download/v1.15.0/AutoConnect-1.15.0.zip"
+                length="10023460"
+                type="application/octet-stream"
+                sparkle:edSignature="1Yb7ZGL8s5YxjTfcyZtMqH/hJ/qmYUSFP61Wxqc2pxlImARZrrB+TwQE3R0dN8VWTo2HMTgZtWet4P3wFtI5Dw==" />
+        </item>
+        <item>
             <title>1.14.0</title>
             <pubDate>Tue, 15 Dec 2026 13:20:28 +0000</pubDate>
             <sparkle:version>22</sparkle:version>
