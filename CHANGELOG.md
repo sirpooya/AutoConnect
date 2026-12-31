@@ -10,6 +10,19 @@ section when a release is cut.
 
 ## [Unreleased]
 
+### Added
+- Optional coloured status dot in the menu bar icon: green when connected, orange while connecting or reconnecting. Turn it on in Settings > General > Menu bar.
+- A flag beside the connection name shows which country your traffic is leaving from: looked up again on every connect, and shown only while the VPN is connected.
+- The menu bar icon gently fades in and out while the VPN is connecting or reconnecting, like the Personal Hotspot icon.
+- The VPN switch remembers its position. If it was on when the Mac restarted, or when AutoConnect crashed, updated or quit, the VPN connects again the next time AutoConnect opens.
+
+### Changed
+- Switching the VPN off now gives you your internet back. With Block internet while reconnecting on, the block used to stay up after you switched off a VPN that had dropped, until you turned blocking off in Settings. Switching back on within a few seconds still keeps the internet blocked while you sign in.
+
+### Fixed
+- Apps that tried to connect while the internet was blocked could finish connecting outside the VPN once it came back, showing your real IP address. Those attempts are now refused at once, so apps reconnect through the VPN.
+- Local servers such as localhost dev servers keep working while the internet is blocked during a reconnect.
+
 ## [1.14.0] - 2026-12-15
 
 > A stuck VPN recovers by itself, there is a Try Again button, and the internet stays blocked until the VPN is really back.

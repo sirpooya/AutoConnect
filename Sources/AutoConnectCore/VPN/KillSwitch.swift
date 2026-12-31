@@ -23,11 +23,12 @@ public enum KillSwitch {
     /// Blocking covers the reconnect gap and a reconnect that gave up (`failed`), because giving up
     /// is not the user agreeing to go out unprotected.
     ///
-    /// `isBlocking` is whether the block is already wanted, and once it is, only a tunnel ends it:
-    /// cancelling a stuck reconnect or its sign-in, then connecting again, is how people recover,
-    /// and lifting the block on the cancel exposed them for the whole of the next connect.
-    /// Disconnecting a working tunnel still never blocks. The way out by hand is either switch
-    /// in Settings, which arrives here as `enabled: false`.
+    /// `isBlocking` is whether the block is already wanted, and once it is, the phases alone never
+    /// end it short of a tunnel: Try Again, a sign-in that gave up and a dismissed error all keep
+    /// it. Switching the VPN off by hand does end it, by clearing `isBlocking` before it gets here,
+    /// because that is the user saying they want the internet back without the VPN. Switching back
+    /// on within seconds counts as a recovery and blocks again. Disconnecting a working tunnel
+    /// never blocks. The Settings switch arrives here as `enabled: false`.
     public static func shouldBlock(
         enabled: Bool, hadTunnel: Bool, isBlocking: Bool, state: State
     ) -> Bool {
@@ -71,10 +72,19 @@ public enum KillSwitch {
     ///
     /// What still gets out: loopback, DHCP (or the network can never come back), DNS (or the
     /// gateway cannot be found), the local network, and `allowed`: the gateway and the sign-in
-    /// pages, which the reconnect itself has to reach. Everything else is dropped.
+    /// pages, which the reconnect itself has to reach. Everything else is refused.
+    ///
+    /// Refused (`return`), never silently dropped. A dropped connection attempt stays alive and
+    /// keeps retrying from the Wi-Fi address it started on, so the retry after the block lifted
+    /// completed beside the VPN and showed the user's real address. A refused one ends there, and
+    /// the app's next attempt goes through the tunnel.
+    ///
+    /// Loopback passes both ways with `no state`. Outbound with state left localhost timing out
+    /// while the block was up (a Vite dev server on 2026-12-20), because pf tracks a loopback
+    /// connection as it leaves and arrives on the same interface and dropped part of it.
     public static func ruleset(allowing allowed: [String]) -> String {
         var lines = [
-            "pass out quick on lo0 all",
+            "pass quick on lo0 all no state",
             "pass out quick inet proto udp from any port 68 to any port 67",
             "pass out quick proto { tcp udp } from any to any port 53",
             "pass out quick inet from any to { \(localNetworks4.joined(separator: ", ")) }",
@@ -91,7 +101,7 @@ public enum KillSwitch {
             lines.append("pass out quick inet6 from any to { \(v6.joined(separator: ", ")) }")
         }
 
-        lines.append("block drop out quick all")
+        lines.append("block return out quick all")
         return lines.joined(separator: "\n") + "\n"
     }
 

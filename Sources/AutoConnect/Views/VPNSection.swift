@@ -9,6 +9,7 @@ struct VPNSection: View {
     /// Only so the Set Up button can hand the settings window the same objects the panel uses.
     @EnvironmentObject private var state: AppState
     @EnvironmentObject private var notifier: VPNStatusNotifier
+    @EnvironmentObject private var publicIP: PublicIPMonitor
 
     /// Live from the playground, so the dot and its pulse can be tuned while running.
     private var params: VPNStatusParams { VPNStatusParams.shared }
@@ -155,6 +156,12 @@ struct VPNSection: View {
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
+
+                // The country the VPN puts you in. Connected only, never the network's own.
+                if case .connected = shown, let flag = publicIP.current?.flag {
+                    Text(flag)
+                        .font(.system(size: 11))
+                }
 
                 if showsChevron {
                     Image(systemName: "chevron.up.chevron.down")

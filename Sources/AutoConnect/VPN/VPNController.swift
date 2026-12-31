@@ -83,6 +83,10 @@ final class VPNController: ObservableObject {
             // fresh counters every few seconds, which is a different phase but the same line,
             // and logging each one grew the file to 3.7MB of "phase: Connected".
             if phase.logLine != oldValue.logLine { DiagnosticLog.write("phase: \(phase.logLine)") }
+            // The same test the switch draws itself from, so what is remembered is what it showed.
+            if !isPreview, !isQuitting {
+                SwitchMemory.record(isOn: phase.isConnectedPhase || phase.isWorking)
+            }
             // A renewal ends the moment it has an answer, either way. `didSet` rather than a
             // line in each of the places that reach these phases, because missing one leaves
             // the flag stuck on and the next real drop silently unreported.
@@ -148,6 +152,9 @@ final class VPNController: ObservableObject {
     /// True for controllers built by `preview`. Suppresses anything that would touch the real
     /// machine, so a mock cannot display or disturb a live tunnel.
     private var isPreview = false
+
+    /// Set once the app is on its way out. See `prepareToQuit`.
+    private var isQuitting = false
 
     /// Preview only. Receives what Connect and Disconnect were asked to do, so the playground can
     /// move its own phase and the controls can be exercised without a gateway. `true` is connect.
@@ -557,6 +564,69 @@ final class VPNController: ObservableObject {
             guard let self, generation == self.connectGeneration else { return }
             self.connectTask = nil
         }
+    }
+
+    // MARK: - Picking up where the last launch left off
+
+    private static let resumingReason = "The VPN was on when AutoConnect last closed."
+
+    /// Switches the VPN back on if it was on when the app last ended, however it ended: a crash,
+    /// a restart, an update or a quit.
+    ///
+    /// Treated as getting back a tunnel that dropped rather than as a first connect, because that
+    /// is what it is: the retries own it, and the block, for someone who has it on, covers the
+    /// sign-in, when every other login item is reaching for the network too.
+    func resumeIfLeftOn() {
+        guard !isPreview, SwitchMemory.wasOn() else { return }
+        // A playground launch runs beside the real app, and must not start a second tunnel.
+        #if DEBUG
+        guard !CommandLine.arguments.contains("--playground") else { return }
+        #endif
+
+        Task { [weak self] in
+            // The setup check takes a moment, and dialling before it answers could start an
+            // engine that an update is about to replace.
+            let deadline = ContinuousClock.now + .seconds(10)
+            while PrivilegedAccessModel.shared.status == .checking, .now < deadline {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard let self, SwitchMemory.shouldResume(
+                wasOn: SwitchMemory.wasOn(),
+                isIdle: self.phase == .idle && self.connectTask == nil,
+                isConfigured: self.profile.isComplete,
+                needsApproval: PrivilegedAccessModel.shared.needsApproval
+            ) else { return }
+
+            DiagnosticLog.write("launch: the VPN was left on, switching it back on")
+            self.userHasConnected = true
+            self.showRetrying(reason: Self.resumingReason, waitingForNetwork: true)
+            // At login the app is up before the Wi-Fi is. With automatic reconnecting on, the
+            // monitor's first report of a working adapter starts the attempt.
+            self.startNetworkMonitorIfNeeded()
+            if !self.autoReconnect { self.connectOnceNetworkIsUp() }
+        }
+    }
+
+    /// The one attempt a launch makes with automatic reconnecting off, where nothing else would
+    /// start it and an attempt over a network that is not up yet would be the only one.
+    private func connectOnceNetworkIsUp() {
+        cancelRenewal()
+        renewalTask = Task { [weak self] in
+            while let self, !self.adaptersUp.values.contains(true) {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+            }
+            guard let delay = self?.policy.networkSettleDelay else { return }
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.connect(userInitiated: false)
+        }
+    }
+
+    /// Keeps the switch's position as it is now. Quitting takes the tunnel down through
+    /// `disconnect`, which would otherwise be remembered as the user switching it off.
+    func prepareToQuit() {
+        isQuitting = true
     }
 
     /// When, and from which connection, the user last switched off a tunnel that was up.
@@ -1493,7 +1563,9 @@ final class VPNController: ObservableObject {
         // An explicit disconnect is an instruction, not a fault: cancel any pending retry and
         // clear the "user wanted this" flag so nothing dials back in behind their back.
         cancelRenewal()
-        if isConnected { switchedOff = (.now, profile.id) }
+        // A block that is up counts as a tunnel that was up: switching back on within the window
+        // is a recovery, and its sign-in must happen behind the block again.
+        if isConnected || killSwitchWanted { switchedOff = (.now, profile.id) }
         userHasConnected = false
         consecutiveFailures = 0
         // Whatever a renewal was doing, this supersedes it: the tunnel is going down and staying
@@ -1504,6 +1576,15 @@ final class VPNController: ObservableObject {
 
         let stopError = teardownTunnelProcess()
         stopClock()
+
+        // Switching off by hand is the user saying they want the internet back without the VPN,
+        // so it lifts the block. Only after the teardown, which waits for a block that is going
+        // up. Try Again and an off-and-on flip still keep it, which is what closed the old leak.
+        if killSwitchWanted {
+            DiagnosticLog.write("kill switch: unblock (switched off by hand)")
+            killSwitchWanted = false
+        }
+        // Setting the phase lifts the block: `didSet` runs `updateKillSwitch`.
         phase = stopError.map(Phase.failed) ?? .idle
     }
 

@@ -32,6 +32,7 @@ struct SettingsView: View {
     @State private var openconnectVersion = "Checking…"
     @State private var status: String?
     @State private var launchAtLogin = false
+    @AppStorage(MenuBarIcon.colouredDotKey) private var colouredDot = false
     /// Guards the write-through: `load` assigns every field, and those assignments
     /// would otherwise each look like an edit and save the profile straight back.
     @State private var isLoaded = false
@@ -302,6 +303,7 @@ struct SettingsView: View {
         SettingsTabBody {
             reconnectSection
             notificationsSection
+            menuBarSection
             startupSection
 
             if let status, tab == .general {
@@ -363,6 +365,18 @@ struct SettingsView: View {
                 text: "On connect, disconnect, drop, reconnect and session renewal."
             )
         }
+    }
+
+    @ViewBuilder
+    private var menuBarSection: some View {
+        SettingsSectionHeader(text: "Menu bar")
+            .padding(.top, 10)
+        SettingsCard {
+            SettingsRow(title: "Coloured status dot") {
+                SettingsSwitch(isOn: $colouredDot)
+            }
+        }
+        SettingsFootnote(text: "Green when connected, orange while connecting or reconnecting.")
     }
 
     @ViewBuilder

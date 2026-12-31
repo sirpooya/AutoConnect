@@ -50,7 +50,7 @@ bundle a menu-bar app needs. **Anything worth testing belongs in `AutoConnectCor
 
 ```
 Sources/
-├── AutoConnectCore/                      # pure logic, no UI, 342 tests
+├── AutoConnectCore/                      # pure logic, no UI, 352 tests
 │   ├── Crypto/
 │   │   ├── Base32.swift              # RFC 4648 decode + encode
 │   │   └── TOTP.swift                # RFC 6238 / RFC 4226 truncation
@@ -73,6 +73,7 @@ Sources/
 │       ├── OpenConnectVersion.swift   # asks the installed binary what version it is
 │       ├── PinnedCertificate.swift    # what the pinned cert says: names, issuer, expiry
 │       ├── ReconnectPolicy.swift      # when to renew, back off, give up, or distrust "connected"
+│       ├── SwitchMemory.swift         # whether the switch was on, for the next launch
 │       ├── StatusNotification.swift   # which status changes earn a banner, and what it says
 │       └── TunnelStats.swift          # netstat counters, rates, byte formatting
 └── AutoConnect/                           # the app
@@ -156,6 +157,17 @@ Both are vector artwork the user supplies; neither is drawn in code.
   not the shell's, and fails claiming the output directory does not exist.
 - `make-app.sh` also copies SwiftPM's `AutoConnect_AutoConnect.bundle` into `Contents/Resources`, which is
   what makes `Bundle.module` resolve inside the packaged app rather than only under `swift run`.
+- **The coloured status dot** (Settings > General > Menu bar, off by default) is drawn in code by
+  `MenuBarIcon.image(status:set:coloured:)` over the same PDFs, never as separate artwork: the
+  keyhole's head becomes one dot, the same size and place in both states, green on the filled
+  glyph when connected and orange on the outline glyph while working. On the outline glyph the
+  head's ring is cut away but the stem's sides run up to the dot. It is not a template image, so
+  the ink is `labelColor` resolved at draw time; cut with an opaque colour, or the ink's alpha
+  leaves a ghost ring. Keyhole arc set only; other sets fall back to the plain pair.
+- **The icon breathes while working** (`StatusItemController.setBreathing`): the whole icon, in
+  either style, fades 100% to 30% and back every 2s, measured from the Personal Hotspot icon. A
+  Core Animation loop on the button layer, off under Reduce Motion. Breathing only the dot was
+  tried and rejected.
 - **Several glyph sets exist**, chosen with the playground's Menu bar picker: keyhole arc (the
   default), keyhole in circle, padlock, globe, lock. Every set is a pair, outline for disconnected
   and filled for connected, so the meaning survives whichever is picked. Sets that read state only
@@ -339,10 +351,15 @@ Summary of the behavior contract:
 - **The kill switch blocks the reconnect gap, nothing else.** With Block internet while
   reconnecting on (it needs Reconnect automatically), a pf ruleset in the anchor
   `com.apple/autoconnect` drops all outbound traffic from the moment a tunnel that existed is lost
-  until it is back. **Once up, only a live tunnel ends it** (`shouldBlock`'s `isBlocking`), not a
-  cancel and not a dismissed error: cancelling a stuck reconnect and connecting again is how people
-  recover, and lifting the block on the cancel leaked a user's real IP for up to 2.5 minutes. The way
-  out by hand is the Settings switch. An Unblock button was built and the user had it removed.
+  until it is back. **Once up, it holds until a live tunnel, or until the user switches the VPN
+  off** (`shouldBlock`'s `isBlocking`, cleared in `disconnect()`). Try Again and a dismissed error
+  keep it. Switching off by hand (the switch, or Cancel) lifts it: the user asked for that, since
+  "off" means they want the internet back without the VPN, and an earlier build that held the
+  block through the switch left them offline with no way back but Settings. The leak that rule had
+  closed (cancel a stuck reconnect, connect again, real IP out for up to 2.5 minutes) is covered by
+  `isFlippingBackOn` instead: `switchedOff` is recorded when a block was up as well as when the
+  tunnel was, so switching back on within 10 seconds blocks again. An Unblock button was built and
+  the user had it removed.
   **"CSTP connected" is not connected.** openconnect prints it before the UDP handshake, and sets the
   device and routes only after: 14 seconds later where UDP is blocked, with nothing using the tunnel.
   A first connect is connected at "Configured as", and a block that is up holds until the default
@@ -362,6 +379,10 @@ Summary of the behavior contract:
   network and put the block up a minute late. There is deliberately no lock beside the
   connection name: a lock reads as "this connection is secure", not "the block is armed". The
   "Internet blocked until the VPN is back." line under the status is the one signal.
+  **It refuses (`block return`), never drops.** A dropped attempt keeps retrying from the Wi-Fi
+  address it started on, and completed beside the VPN the moment the block lifted, then stayed outside the tunnel.
+  **Loopback passes both ways with `no state`.** The earlier `pass out quick on lo0` kept state,
+  and localhost (a Vite dev server) timed out in every browser while the block was up.
 - **Retries have no timer to show.** Every attempt is `ReconnectPolicy.retryInterval` (3s) after
   the last, with no backoff, no countdown and no attempt count in the panel: the user ruled that
   checking a dead network constantly costs nothing worth saving, and a ladder climbing to two
@@ -402,6 +423,12 @@ Summary of the behavior contract:
   failed, and on any connect step that runs over 20 seconds.
 - **Off and on again within 10 seconds counts as a recovery** (`isFlippingBackOn`), so the block goes
   up: a dead tunnel reads "Connected" for up to a minute, and that flip leaked the whole sign-in.
+- **The switch's position survives the app** (`SwitchMemory`, `VPNController.resumeIfLeftOn`). Left
+  on through a crash, a restart, an update or a quit, the next launch connects again; left off, it
+  stays off. What is saved is what the switch showed, so an attempt that failed for good is
+  remembered as off and a refused password is not sent again at every login. Quitting disconnects,
+  so `prepareToQuit` freezes the memory first. A resume counts as a recovery, so the block covers
+  its sign-in, and it waits for an adapter, because at login the app is up before the Wi-Fi.
 - **The sign-in window opens floating, on every Space.** A reconnect opens it with no click behind
   it. When the user is busy in another app macOS refuses the activation, and `makeKeyAndOrderFront`
   then leaves the window behind that app: reproduced with Chrome in front. In one user's log 5 of the

@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import AutoConnectCore
 import Combine
 import SwiftUI
@@ -20,6 +21,8 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
     let vpn = VPNController()
     /// Turns phase changes into banners, when Settings says to. Silent by default.
     let notifier = VPNStatusNotifier()
+    /// Where traffic leaves from, shown as a flag beside the connection name.
+    let publicIP = PublicIPMonitor()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
 
@@ -60,8 +63,11 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
     ///
     /// openconnect is a separate root process, so without this it keeps running after a quit and
     /// the machine stays on the VPN with nothing managing it. Adoption exists for the cases this
-    /// cannot cover, a crash or a force quit, but a deliberate quit means deliberately off.
+    /// cannot cover, a crash or a force quit. The switch's position is kept, so the next launch
+    /// brings the VPN back if it was on.
     func applicationWillTerminate(_ notification: Notification) {
+        vpn.prepareToQuit()
+
         // Before the guard: a block is up exactly when the tunnel is not, and nothing will be
         // left running to lift it.
         vpn.releaseKillSwitchNow()
@@ -149,6 +155,7 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
             .sink { [weak self] phase in
                 guard let self else { return }
                 apply(phase: phase)
+                publicIP.phaseChanged(phase)
                 // The icon is for whoever is looking at the menu bar; the banner is for whoever
                 // is not. Both are driven from the one place the phase is observed.
                 notifier.record(
@@ -164,7 +171,9 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
                 .environmentObject(state)
                 .environmentObject(vpn)
                 .environmentObject(notifier)
+                .environmentObject(publicIP)
         )
+        publicIP.start()
         // Let SwiftUI drive the popover's height, so the panel grows and shrinks with the
         // account list instead of being pinned to a guessed size.
         hosting.sizingOptions = [.preferredContentSize]
@@ -219,17 +228,63 @@ final class StatusItemController: NSObject, NSApplicationDelegate {
             name: .vpnStatusParamsChanged,
             object: nil
         )
+
+        // The Settings switch for the coloured dot writes straight to defaults.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(paramsChanged),
+            name: UserDefaults.didChangeNotification,
+            object: nil
+        )
+
+        // Last, so the icon and the banners are already watching when the phase moves.
+        vpn.resumeIfLeftOn()
     }
 
     /// Only a live tunnel counts as connected: connecting and failed both show the off glyph, so
-    /// the icon never claims protection the machine does not have.
+    /// the icon never claims protection the machine does not have. With the coloured style on,
+    /// work under way also earns an orange dot on that off glyph.
     private func apply(phase: VPNController.Phase) {
-        let isConnected: Bool
-        if case .connected = phase { isConnected = true } else { isConnected = false }
+        let status: MenuBarIcon.Status
+        if case .connected = phase {
+            status = .connected
+        } else {
+            status = phase.isWorking ? .working : .off
+        }
 
         let set = MenuBarIconSet(rawValue: VPNStatusParams.shared.menuBarIconSet) ?? .keyholeArc
-        statusItem?.button?.image = MenuBarIcon.image(connected: isConnected, set: set)
+        statusItem?.button?.image = MenuBarIcon.image(
+            status: status, set: set, coloured: MenuBarIcon.colouredDot
+        )
         statusItem?.button?.toolTip = "AutoConnect: \(phase.label)"
+        setBreathing(status == .working)
+    }
+
+    /// While work is under way the whole icon fades between dim and full, the way macOS's own
+    /// Personal Hotspot icon does while it joins: about 2s a breath, measured from a recording.
+    /// A Core Animation loop on the button's layer, so it costs no redraws, and nothing under
+    /// Reduce Motion, where the orange dot or the outline already says it is not connected.
+    private func setBreathing(_ on: Bool) {
+        guard let button = statusItem?.button else { return }
+        button.wantsLayer = true
+        guard let layer = button.layer else { return }
+        let key = "autoconnect.breathing"
+        let wanted = on && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if wanted == (layer.animation(forKey: key) != nil) { return }
+
+        if wanted {
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 1.0
+            pulse.toValue = 0.3
+            pulse.duration = 1.0
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            pulse.isRemovedOnCompletion = false
+            layer.add(pulse, forKey: key)
+        } else {
+            layer.removeAnimation(forKey: key)
+        }
     }
 
     @objc private func paramsChanged() {

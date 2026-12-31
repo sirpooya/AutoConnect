@@ -622,6 +622,8 @@ struct VPNStatusStage: View {
                         .environmentObject(mock.controller)
                         // The panel's Settings button needs one; the preview copy posts nothing.
                         .environmentObject(mock.notifier)
+                        // A fixed answer: the mock never asks the internet where it is.
+                        .environmentObject(mock.publicIP)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
@@ -646,13 +648,17 @@ struct VPNStatusStage: View {
         let controller: VPNController
         let state: AppState
         let notifier: VPNStatusNotifier
+        let publicIP: PublicIPMonitor
     }
 
     private func rebuildMock() {
         mock = Mock(
             controller: mockController,
             state: mockState,
-            notifier: mockNotifier
+            notifier: mockNotifier,
+            publicIP: PublicIPMonitor(
+                preview: PublicIP(address: "203.0.113.7", countryCode: "DE"), isPreview: true
+            )
         )
     }
 

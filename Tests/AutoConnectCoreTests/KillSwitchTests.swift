@@ -59,12 +59,16 @@ final class KillSwitchTests: XCTestCase {
 
     // MARK: - The ruleset
 
-    func testRulesetLetsTheReconnectThroughAndDropsTheRest() {
+    func testRulesetLetsTheReconnectThroughAndRefusesTheRest() {
         let rules = KillSwitch.ruleset(allowing: ["203.0.113.7", "2001:db8::1"])
         let lines = rules.split(separator: "\n").map(String.init)
 
-        XCTAssertEqual(lines.first, "pass out quick on lo0 all")
-        XCTAssertEqual(lines.last, "block drop out quick all", "the drop must come after every pass")
+        XCTAssertEqual(lines.first, "pass quick on lo0 all no state")
+        XCTAssertEqual(lines.last, "block return out quick all", "the block must come after every pass")
+        XCTAssertFalse(
+            rules.contains("block drop"),
+            "a dropped attempt outlives the block and completes beside the VPN"
+        )
         XCTAssertTrue(rules.contains("port 67"), "DHCP, or the network cannot come back")
         XCTAssertTrue(rules.contains("port 53"), "DNS, or the gateway cannot be found")
         XCTAssertTrue(rules.contains("pass out quick inet from any to { 203.0.113.7 }"))
@@ -82,7 +86,7 @@ final class KillSwitchTests: XCTestCase {
 
     func testNoAllowedAddressesStillBlocks() {
         let rules = KillSwitch.ruleset(allowing: [])
-        XCTAssertTrue(rules.hasSuffix("block drop out quick all\n"))
+        XCTAssertTrue(rules.hasSuffix("block return out quick all\n"))
     }
 
     // MARK: - Commands
