@@ -9,7 +9,7 @@ import XCTest
 ///
 /// ```
 /// openssl req -x509 -newkey rsa:2048 -nodes -subj \
-///   "/C=IR/O=Example Services/CN=gateway.example.com" \
+///   "/C=US/O=Example Services/CN=gateway.example.com" \
 ///   -addext "subjectAltName=DNS:gateway.example.com,DNS:*.vpn.example.com" \
 ///   -not_before 20260101000000Z -not_after 20360101000000Z
 /// ```
@@ -24,11 +24,11 @@ final class PinnedCertificateTests: XCTestCase {
         let read = PinnedCertificate.read(certificate)
 
         // Cross-checked against `openssl x509 -fingerprint -sha1` and `-sha256`.
-        XCTAssertEqual(read.sha1, "5EB5AB342E5D25D0B1606EE6B2585A6F87453E22")
+        XCTAssertEqual(read.sha1, "A8BD72900DDB4D78942A78B3A5E978C57F61F16C")
         XCTAssertEqual(
             read.sha256,
-            "347CC287E485BF5AF3FF983A1FFA87E19BE972981899"
-                + "64D9BCA0CD21A98AE63E"
+            "5C46B15ED47EBF0A7DE6F8B4AAD803F94244F55944DD"
+                + "1A4F2D168809DE3740D1"
         )
     }
 
@@ -112,7 +112,7 @@ final class PinnedCertificateTests: XCTestCase {
     func testWildcardCoversExactlyOneLabel() {
         let cert = sample(altNames: ["*.vpn.example.com"])
 
-        XCTAssertTrue(cert.covers(host: "mfa.vpn.example.com"))
+        XCTAssertTrue(cert.covers(host: "eu.vpn.example.com"))
         XCTAssertFalse(cert.covers(host: "vpn.example.com"), "the bare domain is not covered")
         XCTAssertFalse(cert.covers(host: "a.b.vpn.example.com"), "one label only")
     }
@@ -143,7 +143,7 @@ final class PinnedCertificateTests: XCTestCase {
     /// certificate written by a newer build must round-trip through that path unchanged.
     func testSurvivesAProfileRoundTrip() throws {
         var profile = VPNProfile.example
-        profile.certificateSHA1 = "5EB5AB342E5D25D0B1606EE6B2585A6F87453E22"
+        profile.certificateSHA1 = "A8BD72900DDB4D78942A78B3A5E978C57F61F16C"
         profile.certificate = PinnedCertificate.read(
             try fixture(),
             pinnedAt: Date(timeIntervalSince1970: 1_700_000_000)
@@ -193,8 +193,8 @@ final class PinnedCertificateTests: XCTestCase {
         notAfter: Date? = nil
     ) -> PinnedCertificate {
         PinnedCertificate(
-            sha1: "5EB5AB342E5D25D0B1606EE6B2585A6F87453E22",
-            sha256: "347CC287E485BF5AF3FF983A1FFA87E19BE97298189964D9BCA0CD21A98AE63E",
+            sha1: "A8BD72900DDB4D78942A78B3A5E978C57F61F16C",
+            sha256: "5C46B15ED47EBF0A7DE6F8B4AAD803F94244F55944DD1A4F2D168809DE3740D1",
             commonName: commonName,
             subjectAltNames: altNames,
             notAfter: notAfter
@@ -217,22 +217,22 @@ final class PinnedCertificateTests: XCTestCase {
     }
 
     static let fixtureBase64 = """
-        MIIDojCCAoqgAwIBAgIUcXTI2f7A5ciya1UaU4CD1kuE+qAwDQYJKoZIhvcNAQELBQAwRjELMAkG\
-        A1UEBhMCSVIxGTAXBgNVBAoMEEV4YW1wbGUgU2VydmljZXMxHDAaBgNVBAMME21mYS12cG4uZXhh\
-        bXBsZS5jb20wHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjBGMQswCQYDVQQGEwJJUjEZ\
-        MBcGA1UECgwQRXhhbXBsZSBTZXJ2aWNlczEcMBoGA1UEAwwTbWZhLXZwbi5leGFtcGxlLmNvbTCC\
-        ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALHSHvSlbFuW5y3D80BBmcf7SdVwNdDDx4cg\
-        Yb1BY92diuHn4q9LX7HDKkwBmYJz0kmtEGRjkSYGAa8744Q+WF5ZwZTx4JLQABQgY61c5bhC5uuO\
-        9avidqXPkg/HeMfkU23SVUMRgiUwoPMJOXbPXwl/rFksiXQU+UV6av0Ec2RcpwFGl3G0eFDCH4dj\
-        1O8ejyzBUZT3YaZuscfG16FBQPiqAAqsxfgO6Ye2bpJHFnyyB5swL9JTL06ie9NC1+ZxvyPgMLay\
-        Pijzoty9bqEao4KGHxXHdO+3shTSArsNM2hBpDdFMfsiyzy45hTcLnMYEq+kUvoPfJC7omo1K06C\
-        sqcCAwEAAaOBhzCBhDAdBgNVHQ4EFgQUOTkjsHshUBL0Kzb90o5ivRyTQxYwHwYDVR0jBBgwFoAU\
-        OTkjsHshUBL0Kzb90o5ivRyTQxYwDwYDVR0TAQH/BAUwAwEB/zAxBgNVHREEKjAoghNtZmEtdnBu\
-        LmV4YW1wbGUuY29tghEqLnZwbi5leGFtcGxlLmNvbTANBgkqhkiG9w0BAQsFAAOCAQEAY7tyDZYI\
-        9YJ94b47A8zBsHCw2UJxKEzqwi8DwMw+S7GOLvE4JFM3REunN/Je7KIkIe59glOrEcCRd9ncNhvj\
-        MJuDAKbjgvEe+DYE0IlFz36V7P+86AP/2zUKyNHph2u1CwuvxxAapyAI4tLHYYPLOcxwxtWmbb7u\
-        VrMKPJi05Gb2DJpf4E5eWyNZMnorjFBSbZA5wgZayjy56CAt4SgqrvOg22ZY7Zq0ejPM4wLkn2sA\
-        9i/62oNgfzPSgjAAopXUiMo6/1ZKbn17s5+9cVpifuUtqdhYYOiz6dGXTGCSDWFVGRn4PPxThI7m\
-        3oBRXGZnchLHxvzRsNqyvOGaqK4PaQ==
+        MIIDojCCAoqgAwIBAgIUIb8joDzD96pvxb0ab7GsXdgzcj8wDQYJKoZIhvcNAQELBQAwRjELMAkG\
+        A1UEBhMCVVMxGTAXBgNVBAoMEEV4YW1wbGUgU2VydmljZXMxHDAaBgNVBAMME2dhdGV3YXkuZXhh\
+        bXBsZS5jb20wHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjBGMQswCQYDVQQGEwJVUzEZ\
+        MBcGA1UECgwQRXhhbXBsZSBTZXJ2aWNlczEcMBoGA1UEAwwTZ2F0ZXdheS5leGFtcGxlLmNvbTCC\
+        ASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALs3EXwnRH0VkZNakb0NjTP76j65wB7OHK65\
+        PpQpiffc8KaHQjG34QfW9VyXEEqXqHrPa3dIhfbDm9PJ9+lum+Xfckfh71wuknaXmap/H8/aiUZJ\
+        4AKRgKcvfgJz5jBqGIt9kisE2GXvnG/x8giFO1SAYskDYoOtGy0wx2nJTJ1E0EICUsobdVQUHJ9s\
+        rBpL2Bk+6EgVGdKhP13oew3UAFTQJyfbU70aHponF5I2Ir4gfDpWYqSXktTkgYxplnqxP02y8E35\
+        9DPjCWAtoO8uLiJVSudw7Z0X6eOhAx5XiN23eln198viMUfYWg7n80QC9fHpymqraQFRQwXoz2Sg\
+        ETsCAwEAAaOBhzCBhDAdBgNVHQ4EFgQUN7R4IrMYl4zeUMtxSveEU9c4umgwHwYDVR0jBBgwFoAU\
+        N7R4IrMYl4zeUMtxSveEU9c4umgwDwYDVR0TAQH/BAUwAwEB/zAxBgNVHREEKjAoghNnYXRld2F5\
+        LmV4YW1wbGUuY29tghEqLnZwbi5leGFtcGxlLmNvbTANBgkqhkiG9w0BAQsFAAOCAQEAISqzRK+1\
+        qGWFHkzK0tKrpb/kH1PNnBu+K2ex+P+JTuuXrFWMhuhZZu0LALT8iccxqV7DfJ3TbOZL+lSAAfOP\
+        R+oyBGmRc8eFzll7/Dw2xbDqRB6yoT7Ac4uZHIhZrslz7u5d4K9X/FmwRtGwYd1eGcw1hd42Tg/K\
+        ozBYWrpFmMs27kLSeVnCaQhGOvg4xlQjTXuiH/gZ5MMtK2Mb96wQGb7TEaaQ5z3s475LTPPsTMvy\
+        baNZwnfrT9bI22nbVMgW3+owxI4bKBf3F06c01npzdH4Su9akxH3A3/mfFAA33FQXUX2vV7J5srp\
+        SKgwC/IyM+LyFPG4/aFbnYTIVSCmBg==
         """
 }

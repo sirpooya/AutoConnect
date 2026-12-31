@@ -380,7 +380,8 @@ Summary of the behavior contract:
   connection name: a lock reads as "this connection is secure", not "the block is armed". The
   "Internet blocked until the VPN is back." line under the status is the one signal.
   **It refuses (`block return`), never drops.** A dropped attempt keeps retrying from the Wi-Fi
-  address it started on, and completed beside the VPN the moment the block lifted, then stayed outside the tunnel.
+  address it started on, and completed beside the VPN the moment the block lifted, then stayed
+  outside the tunnel.
   **Loopback passes both ways with `no state`.** The earlier `pass out quick on lo0` kept state,
   and localhost (a Vite dev server) timed out in every browser while the block was up.
 - **Retries have no timer to show.** Every attempt is `ReconnectPolicy.retryInterval` (3s) after
@@ -595,9 +596,8 @@ VPN connector:
 - [x] Reconnect decisions are pure and tested (renewal lead, backoff, give-up, network change,
       and the health of a tunnel that claims to be connected).
 - [x] **Connects end to end and brings up a working tunnel with corporate DNS.** Verified live on
-      2026-08-21: `utun6` at `10.100.100.17`, default route through it, nameservers `192.0.2.21`
-      and `192.0.2.22`. The four steps, the pin check and the sudo spawn all hold against the
-      real gateway.
+      2026-08-21: tunnel address assigned, default route through it, corporate nameservers in place.
+      The four steps, the pin check and the sudo spawn all hold against the real gateway.
 - [x] Autofill completes a connect with zero typing: username, password and OTP all injected, the
       token captured, and no field touched by hand.
 - [x] Falls back to the visible window when a selector does not match. The rule is still fail-open,
